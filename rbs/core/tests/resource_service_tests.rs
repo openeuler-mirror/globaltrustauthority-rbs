@@ -138,6 +138,7 @@ struct MockPolicyClient {
     validate_policy_result: Mutex<MockResult<bool>>,
     get_policy_content_result: Mutex<MockResult<String>>,
     relation_res_ids_result: Mutex<MockResult<Vec<String>>>,
+    validate_policy_call_count: Mutex<u32>,
 }
 
 #[allow(dead_code)]
@@ -147,13 +148,19 @@ impl MockPolicyClient {
             validate_policy_result: Mutex::new(Ok(true)),
             get_policy_content_result: Mutex::new(Ok(String::new())),
             relation_res_ids_result: Mutex::new(Ok(vec![])),
+            validate_policy_call_count: Mutex::new(0),
         }
+    }
+
+    fn validate_policy_call_count(&self) -> u32 {
+        *self.validate_policy_call_count.lock().unwrap()
     }
 }
 
 #[async_trait]
 impl PolicyClient for MockPolicyClient {
     async fn validate_policy(&self, _policy_id: &str, _username: &str) -> MockResult<bool> {
+        *self.validate_policy_call_count.lock().unwrap() += 1;
         self.validate_policy_result.lock().unwrap().clone()
     }
 
@@ -873,6 +880,49 @@ async fn test_put_update_permission_denied_different_user() {
         Err(ResourceError::PermissionDenied) => {}
         _ => panic!("Expected PermissionDenied, got {:?}", result),
     }
+}
+
+/// UT-RS-009b: PUT update on another user's resource with `policy_id` omitted
+/// must deny with a bare `PermissionDenied` BEFORE the "kept binding" is
+/// resolved. The old order resolved the effective policy from the victim's
+/// row and ran `validate_policy` with it, so the caller received
+/// `PolicyIdInvalid("<victim's policy id>")` — leaking both the resource's
+/// existence and its policy binding.
+#[tokio::test]
+async fn test_put_update_cross_user_no_policy_id_denies_before_policy_use() {
+    let mut entity = make_entity();
+    entity.username = OTHER_USER.to_string(); // owned by OTHER_USER
+
+    let repo = MockResourceRepository::new();
+    *repo.find_by_uri_result.lock().unwrap() = Ok(Some(entity));
+    let policy = Arc::new(MockPolicyClient::new());
+    // If the flow consulted the policy client, it would fail with
+    // PolicyIdInvalid echoing the victim's policy id (the old behavior).
+    *policy.validate_policy_result.lock().unwrap() = Ok(false);
+    let mut bp = BackendProvider::new();
+    bp.register("vault", Arc::new(MockResourceBackend::new()));
+    let authz = MockAuthzChecker::new();
+    let svc = ResourceService::new(
+        Arc::new(repo),
+        Arc::new(authz),
+        bp,
+        policy.clone(),
+        ResourceValidator::new(ResourceConfig::default()),
+    );
+
+    let mut req = update_req();
+    req.policy_id = None; // would resolve the victim's binding under the old order
+
+    let result = svc.update(&admin_ctx(TEST_USER), TEST_URI, &req).await;
+    match result {
+        Err(ResourceError::PermissionDenied) => {}
+        other => panic!("Expected PermissionDenied, got {:?}", other),
+    }
+    assert_eq!(
+        policy.validate_policy_call_count(),
+        0,
+        "cross-owner denial must run before any policy lookup"
+    );
 }
 
 /// UT-RS-010: PUT create no permission – resource missing and authz denies create

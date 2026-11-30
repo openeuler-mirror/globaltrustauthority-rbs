@@ -794,6 +794,61 @@ async fn resource_validation_errors_return_400() {
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "a policy owned by another user cannot be bound");
 }
 
+/// Cross-owner update denial must be a bare 403 that leaks neither the
+/// resource's existence nor the owner's policy binding: the ownership check
+/// runs before the "kept binding" resolution, so the victim's policy id can
+/// never reach the response body (the old order echoed it inside a 400
+/// `PolicyIdInvalid` message when `policy_id` was omitted).
+#[actix_web::test]
+async fn resource_update_cross_owner_denied_without_leaking_binding() {
+    ensure_db();
+    let upstream = start_mock_upstream().await;
+    let core = build_core(&upstream);
+    seed_user("res_xuser_owner").await;
+    seed_user("res_xuser_other").await;
+    let owner_policy = seed_policy(&core, "res_xuser_owner", "res-xuser-owner-policy", &allow_all_rego()).await;
+    let other_policy = seed_policy(&core, "res_xuser_other", "res-xuser-other-policy", &allow_all_rego()).await;
+
+    // The owner creates the resource bound to its own policy.
+    let owner_app = build_app(core.clone(), bearer_auth("res_xuser_owner")).await;
+    let req = test::TestRequest::post()
+        .uri("/rbs/v0/vault/res-xuser-repo/secret/res-xuser-secret")
+        .insert_header(bearer("user-token"))
+        .set_json(json!({"policy_id": owner_policy, "content_type": "text", "content": b64("owner-secret")}))
+        .to_request();
+    let resp = test::call_service(&owner_app, req).await;
+    assert_eq!(resp.status(), StatusCode::CREATED, "owner create must succeed");
+
+    // Another user PUTs the same URI.
+    let other_app = build_app(core, bearer_auth("res_xuser_other")).await;
+
+    // (a) `policy_id` omitted: old order echoed the owner's policy id in a
+    // 400 body; must now be a bare 403.
+    let req = test::TestRequest::put()
+        .uri("/rbs/v0/vault/res-xuser-repo/secret/res-xuser-secret")
+        .insert_header(bearer("user-token"))
+        .set_json(json!({"content_type": "text"}))
+        .to_request();
+    let resp = test::call_service(&other_app, req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "cross-owner update must be denied");
+    let err = body_json(resp).await;
+    let msg = err["error"].as_str().expect("error message");
+    assert_eq!(msg, "permission denied", "denial must be a bare message: {msg}");
+    assert!(!msg.contains(&owner_policy), "owner's policy id must not leak: {msg}");
+
+    // (b) `policy_id` supplied (the caller's own valid policy): same bare 403.
+    let req = test::TestRequest::put()
+        .uri("/rbs/v0/vault/res-xuser-repo/secret/res-xuser-secret")
+        .insert_header(bearer("user-token"))
+        .set_json(json!({"policy_id": other_policy, "content_type": "text"}))
+        .to_request();
+    let resp = test::call_service(&other_app, req).await;
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN, "cross-owner update must be denied");
+    let err = body_json(resp).await;
+    let msg = err["error"].as_str().expect("error message");
+    assert_eq!(msg, "permission denied", "denial must be a bare message: {msg}");
+}
+
 // ===========================================================================
 // Resource retrieve (`POST /rbs/v0/{uri}/retrieve`)
 // ===========================================================================

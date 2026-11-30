@@ -307,6 +307,48 @@ fn json_log_keeps_forged_message_in_one_record() {
     assert_eq!(record["message"], format!("token validation failed for sub={FORGED_SUB}"));
 }
 
+/// Payload shaped like the resource-path vector: a percent-decoded URI segment
+/// (`GET /rbs/v0/vault/repo/secret/na%1B%5B2J%07%9B`) logged by the
+/// get/get_info handlers before validation. ESC/BEL and the C1 CSI byte would
+/// otherwise reach the plain-text file raw and replay as terminal control
+/// sequences under `cat`/`tail -f`.
+const CONTROL_URI_SEGMENT: &str = "na\u{1b}[2J\u{7}\u{9b}";
+
+/// Plain-text output must not emit any non-newline control character raw:
+/// they survive line forging but still pass through byte-for-byte, so
+/// viewing the log in a terminal would execute them as ANSI/CSI sequences.
+#[test]
+#[serial]
+fn plain_text_log_escapes_non_newline_control_chars_in_message() {
+    let dir = tempdir().expect("create temp dir");
+    let log_file = dir.path().join("log-injection-controls.log");
+
+    let config = LoggingConfig {
+        level: "info".to_string(),
+        format: "text".to_string(),
+        file_path: Some(log_file.to_string_lossy().to_string()),
+        enable_rotation: false,
+        rotation: LogRotationConfig::default(),
+        file_mode: 0o600,
+    };
+
+    init_logging(&config).expect("init_logging should succeed");
+    log::info!("Resource get HTTP request received: uri='/rbs/v0/vault/repo/secret/{CONTROL_URI_SEGMENT}'");
+    log::logger().flush();
+
+    let content = fs::read_to_string(&log_file).unwrap();
+    for c in content[..content.len() - 1].chars() {
+        assert!(
+            !c.is_control(),
+            "control chars must be escaped, found {c:?}; got: {content:?}"
+        );
+    }
+    assert!(
+        content.contains("na\\u001b[2J\\u0007\\u009b"),
+        "ESC/BEL/CSI must stay visibly escaped in place; got: {content:?}"
+    );
+}
+
 // ============ Stderr Tests ============
 
 #[cfg(unix)]

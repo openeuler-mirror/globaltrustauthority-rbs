@@ -18,6 +18,7 @@ use rbs_api_types::{
     PolicyResponse, UpdatePolicyRequest, POLICY_BATCH_DELETE_MAX_IDS, validate_policy_id,
 };
 use rbs_core::policy::service::PolicyQuery;
+use rbs_core::policy::PolicyError;
 use rbs_core::RbsCore;
 use std::sync::Arc;
 use validator::Validate;
@@ -29,15 +30,23 @@ fn require_auth(req: &HttpRequest) -> Result<rbs_core::AuthContext, HttpResponse
         .ok_or_else(|| HttpResponse::Unauthorized().json(ErrorBody::new("authentication required".to_string())))
 }
 
-fn error_response(e: impl ToString, status: u16) -> HttpResponse {
-    let msg = e.to_string();
+/// Render a `PolicyError` as the HTTP error response.
+///
+/// The full error text (including database detail) stays in server-side
+/// logs — the repositories log the raw DB error, and `detail` is logged here
+/// again. The client body uses [`PolicyError::external_message`], which
+/// collapses internal database faults to a generic message so SQL and driver
+/// internals never leave the process in a response body.
+fn error_response(e: PolicyError) -> HttpResponse {
+    let status = e.http_status();
+    let detail = e.to_string();
     if status >= 500 {
-        log::error!("Policy HTTP error response: status={}, error='{}'", status, msg);
+        log::error!("Policy HTTP error response: status={}, error='{}'", status, detail);
     } else if status >= 400 {
-        log::error!("Policy HTTP error response: status={}, error='{}'", status, msg);
+        log::error!("Policy HTTP error response: status={}, error='{}'", status, detail);
     }
     HttpResponse::build(StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR))
-        .json(ErrorBody::new(msg))
+        .json(ErrorBody::new(e.external_message()))
 }
 
 fn validate_path_id(policy_id: &str) -> Result<(), HttpResponse> {
@@ -93,7 +102,7 @@ pub async fn list_policies(
             log::info!("Policy list succeeded: user='{}', total_count={}", ctx.sub(), resp.total_count);
             HttpResponse::Ok().json(resp)
         }
-        Err(e) => error_response(e.to_string(), e.http_status()),
+        Err(e) => error_response(e),
     }
 }
 
@@ -131,7 +140,7 @@ pub async fn create_policy(
             log::info!("Policy create succeeded: id='{}', user='{}'", resp.policy_id, ctx.sub());
             HttpResponse::Created().json(resp)
         }
-        Err(e) => error_response(e.to_string(), e.http_status()),
+        Err(e) => error_response(e),
     }
 }
 
@@ -168,7 +177,7 @@ pub async fn get_policy(
             log::info!("Policy get succeeded: id='{}', user='{}'", id, ctx.sub());
             HttpResponse::Ok().json(resp)
         }
-        Err(e) => error_response(e.to_string(), e.http_status()),
+        Err(e) => error_response(e),
     }
 }
 
@@ -213,7 +222,7 @@ pub async fn update_policy(
             log::info!("Policy update succeeded: id='{}', user='{}'", id, ctx.sub());
             HttpResponse::Ok().json(resp)
         }
-        Err(e) => error_response(e.to_string(), e.http_status()),
+        Err(e) => error_response(e),
     }
 }
 
@@ -252,7 +261,7 @@ pub async fn delete_policy(
             log::info!("Policy delete succeeded: id='{}', user='{}'", pid_clone, ctx.sub());
             HttpResponse::NoContent().finish()
         }
-        Err(e) => error_response(e.to_string(), e.http_status()),
+        Err(e) => error_response(e),
     }
 }
 
@@ -300,6 +309,40 @@ pub async fn batch_delete_policies(
             log::info!("Policy batch_delete succeeded: count={}, user='{}'", ids.len(), ctx.sub());
             HttpResponse::NoContent().finish()
         }
-        Err(e) => error_response(e.to_string(), e.http_status()),
+        Err(e) => error_response(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_response;
+    use actix_web::body::to_bytes;
+    use rbs_core::policy::PolicyError;
+    use serde_json::Value;
+
+    async fn body(resp: actix_web::HttpResponse) -> Value {
+        let bytes = to_bytes(resp.into_body()).await.expect("response body");
+        serde_json::from_slice(&bytes).expect("body must be ErrorBody JSON")
+    }
+
+    /// A database fault must surface a generic message: the raw sea-orm detail
+    /// (SQL text, driver internals) stays in server-side logs only.
+    #[actix_web::test]
+    async fn backend_error_body_hides_database_detail() {
+        let resp = error_response(PolicyError::BackendError {
+            detail: "Err(SqlxError: no such table: t_res_policy) SQL: SELECT ...".to_string(),
+        });
+        assert_eq!(resp.status(), 502);
+        let body = body(resp).await;
+        assert_eq!(body["error"], "internal database error");
+    }
+
+    /// Non-backend errors keep their Display text in the body.
+    #[actix_web::test]
+    async fn not_found_body_keeps_display_text() {
+        let resp = error_response(PolicyError::NotFound);
+        assert_eq!(resp.status(), 404);
+        let body = body(resp).await;
+        assert_eq!(body["error"], "policy not found");
     }
 }
