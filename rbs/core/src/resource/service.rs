@@ -272,6 +272,27 @@ impl ResourceService {
         // resource (and is validated); `None` keeps the existing resource's binding.
         // A brand-new resource created via the upsert path still requires an explicit policy.
         let existing = self.repo.find_by_uri(uri).await?;
+
+        // Ownership check MUST precede every use of the existing row (and any
+        // backend write). The "kept binding" resolution below reads
+        // `existing.policy_id` when the request omits `policy_id`; if a
+        // cross-owner update were allowed to reach that point, the subsequent
+        // `validate_policy` failure would echo the other user's policy id in
+        // the 400 response body — leaking both the resource's existence and
+        // its policy binding. Running the check first also means `content`
+        // is never decoded for a doomed request (no plaintext to zeroize) and
+        // an attacker with a valid policy cannot reach the backend write
+        // path before the 403 is returned.
+        if let Some(ref existing_entity) = existing {
+            if existing_entity.username != username {
+                log::error!(
+                    "Resource update denied: user '{}' cannot update resource '{}' owned by '{}'",
+                    username, uri, existing_entity.username
+                );
+                return Err(ResourceError::PermissionDenied);
+            }
+        }
+
         let effective_policy_id = match req.policy_id.as_deref() {
             Some(pid) if !pid.is_empty() => pid.to_string(),
             Some(_) => {
@@ -308,18 +329,6 @@ impl ResourceService {
             None => None,
         };
         let desc = build_resource_desc(&parsed);
-        // Ownership check MUST precede any backend write: otherwise an
-        // attacker with a valid policy could overwrite another user's HSM
-        // object before the 403 is returned.
-        if let Some(ref existing_entity) = existing {
-            if existing_entity.username != username {
-                log::error!(
-                    "Resource update denied: user '{}' cannot update resource '{}' owned by '{}'",
-                    username, uri, existing_entity.username
-                );
-                return Err(ResourceError::PermissionDenied);
-            }
-        }
 
         let caps = backend.capabilities();
         // Parameter pre-check: content present but backend cannot store it →

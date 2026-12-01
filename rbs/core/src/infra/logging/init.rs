@@ -181,17 +181,30 @@ fn format_timestamp(time: &SystemTime) -> String {
     local.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// Escape line-break characters in a log message so untrusted values
-/// interpolated into it (e.g. a JWT `sub` claim from an unauthenticated
-/// request, or a path parameter) cannot forge additional log lines in the
-/// plain-text format (log injection, CWE-117). The escapes are visible
-/// (`\n`, `\r`, `\u2028`, `\u2029`) to preserve the information.
+/// Escape control characters in a log message so untrusted values
+/// interpolated into it (e.g. a percent-decoded resource URI path logged by
+/// the get/get_info handlers before validation, or a JWT `sub` claim from an
+/// unauthenticated request) cannot manipulate the plain-text log stream.
+///
+/// Two classes matter:
+///
+/// - Newline-ish characters (`\n`, `\r`, U+2028, U+2029) would forge
+///   additional log lines (log injection, CWE-117).
+/// - The remaining control characters (ESC, TAB, VT, FF, BEL, DEL, the C1
+///   range, …) survive line forging but pass through byte-for-byte, so
+///   viewing the file with `cat`/`tail -f` in a terminal replays terminal
+///   control sequences (e.g. ANSI escapes) under the attacker's control.
+///
+/// All of them are escaped visibly (`\n`, `\r`, `\u2028`, `\u2029`,
+/// `\u00xx` for the rest) to preserve the information.
 ///
 /// The JSON branch of `format_line` needs no such pre-escaping: `serde_json`
-/// escapes CR/LF and quotes inside the message string, so a message can never
-/// break out of its own JSON record.
+/// escapes the C0 controls (including CR/LF) and quotes inside the message
+/// string, and the control characters it passes through raw (DEL, C1) are
+/// structurally inert inside a JSON string, so a message can never break out
+/// of its own JSON record.
 fn sanitize_plain_text_message(msg: &str) -> Cow<'_, str> {
-    if !msg.chars().any(|c| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')) {
+    if !msg.chars().any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}')) {
         return Cow::Borrowed(msg);
     }
     let mut out = String::with_capacity(msg.len() + 16);
@@ -201,7 +214,12 @@ fn sanitize_plain_text_message(msg: &str) -> Cow<'_, str> {
             '\r' => out.push_str("\\r"),
             '\u{2028}' => out.push_str("\\u2028"),
             '\u{2029}' => out.push_str("\\u2029"),
-            _ => out.push(c),
+            // C0 controls (NUL..US besides the mnemonics above), DEL and the
+            // C1 range: visible `\u00xx` hex escapes.
+            c if c.is_control() => {
+                out.push_str(&format!("\\u{:04x}", c as u32));
+            }
+            c => out.push(c),
         }
     }
     Cow::Owned(out)
@@ -216,7 +234,8 @@ fn format_line(record: &Record<'_>, config: &LoggingConfig) -> String {
     } else {
         // See `sanitize_plain_text_message`: the message is the only
         // attacker-influenced part of the line (level and timestamp are
-        // generated here), and it must not be able to forge new lines.
+        // generated here), and it must neither forge new lines nor smuggle
+        // raw control characters into the terminal-rendered file.
         let raw_msg = record.args().to_string();
         let msg = sanitize_plain_text_message(&raw_msg);
         format!("{} {} - {}\n", timestamp, record.level(), msg)
@@ -327,6 +346,40 @@ mod tests {
             sanitize_plain_text_message("x\r\n2026-01-01 00:00:00 INFO - forged\u{2028}y"),
             "x\\r\\n2026-01-01 00:00:00 INFO - forged\\u2028y",
         );
+    }
+
+    /// Non-newline control characters (the kind a percent-decoded URI path can
+    /// smuggle past validation, e.g. `%1B%5B2J`) must not reach the log file
+    /// raw: replayed in a terminal they act as terminal control sequences.
+    /// They are escaped visibly as `\u00xx` to preserve the information.
+    #[test]
+    fn sanitize_escapes_non_newline_control_chars() {
+        assert_eq!(sanitize_plain_text_message("\u{1b}[2J"), "\\u001b[2J");
+        assert_eq!(sanitize_plain_text_message("a\tb"), "a\\u0009b");
+        assert_eq!(sanitize_plain_text_message("a\u{0b}b"), "a\\u000bb");
+        assert_eq!(sanitize_plain_text_message("a\u{0c}b"), "a\\u000cb");
+        assert_eq!(sanitize_plain_text_message("a\u{7}b"), "a\\u0007b");
+        assert_eq!(sanitize_plain_text_message("a\u{0}b"), "a\\u0000b");
+        assert_eq!(sanitize_plain_text_message("a\u{7f}b"), "a\\u007fb");
+        // C1 range (e.g. U+009B, the 8-bit CSI): also terminal-interpretable.
+        assert_eq!(sanitize_plain_text_message("a\u{9b}b"), "a\\u009bb");
+    }
+
+    /// Whatever control characters a message carries, the rendered plain-text
+    /// line contains none of them raw — only the visible escapes (the single
+    /// trailing newline is the record terminator added by `format_line`).
+    #[test]
+    fn format_line_plain_text_emits_no_raw_control_chars() {
+        let uri = "/rbs/v0/vault/repo/secret/na\u{1b}[2J\u{7}\u{9b}";
+        let line = line_for(&format!("Resource get HTTP request received: uri='{uri}'"), &plain_config());
+        assert!(line.ends_with('\n'), "record terminator");
+        for c in line[..line.len() - 1].chars() {
+            assert!(
+                !c.is_control(),
+                "control chars must be escaped, found {c:?}; got: {line:?}"
+            );
+        }
+        assert!(line.contains("\\u001b[2J"), "ESC must be visibly escaped; got: {line:?}");
     }
 
     /// The plain-text branch must emit exactly one line for one record, no

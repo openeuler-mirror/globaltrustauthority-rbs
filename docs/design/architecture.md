@@ -797,7 +797,7 @@ flowchart LR
 |--------|----------|
 | Response shape | `ErrorBody { error: string }` |
 | `RbsError::StableCode` | Internal HTTP-status mapping; not serialized in responses by default |
-| Admin / attestation routes | `external_message()` |
+| Admin / attestation / policy routes | `external_message()` — internal database faults collapse to a generic message; full detail stays in server logs |
 | Resource routes | Some errors return `Display` text |
 | Internal causes | Logged separately from client-facing `error` string |
 
