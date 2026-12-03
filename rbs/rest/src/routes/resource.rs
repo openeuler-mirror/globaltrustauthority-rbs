@@ -60,7 +60,7 @@ fn build_uri(path: &str) -> String { format!("/rbs/v0/{}", path) }
         ("res_provider" = String, Path, description = "Backend provider name; must be configured under `resource.backends` in `rbs.yaml` (e.g. `vault`, `ca`, `hsm`); reserved names (`admin`, `attestation`, `resource`, `health`) are rejected"),
         ("repository_name" = String, Path, description = "Repository name (1-32 chars; only letters, digits, `_` and `-`)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_-]+$"),
         ("resource_type" = String, Path, description = "Resource type; must be in the provider's configured `allowed_resource_types` (e.g. `secret`, `cert`, `key`)"),
-        ("resource_name" = String, Path, description = "Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_.-]+$"),
+        ("resource_name" = String, Path, description = "Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`; the whole value must not be `.` or `..` — dot segments would escape the backend path namespace)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_.-]+$"),
     ),
     responses(
         (status = 502, description = "Resource backend error", body = ErrorBody),
@@ -106,7 +106,7 @@ pub async fn create_resource(
         ("res_provider" = String, Path, description = "Backend provider name; must be configured under `resource.backends` in `rbs.yaml` (e.g. `vault`, `ca`, `hsm`); reserved names (`admin`, `attestation`, `resource`, `health`) are rejected"),
         ("repository_name" = String, Path, description = "Repository name (1-32 chars; only letters, digits, `_` and `-`)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_-]+$"),
         ("resource_type" = String, Path, description = "Resource type; must be in the provider's configured `allowed_resource_types` (e.g. `secret`, `cert`, `key`)"),
-        ("resource_name" = String, Path, description = "Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_.-]+$"),
+        ("resource_name" = String, Path, description = "Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`; the whole value must not be `.` or `..` — dot segments would escape the backend path namespace)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_.-]+$"),
     ),
     responses(
         (status = 429, description = "CA backend saturated, or per-IP rate limit exceeded when enabled; retry later", body = ErrorBody),
@@ -149,7 +149,7 @@ pub async fn get_resource(
         ("res_provider" = String, Path, description = "Backend provider name; must be configured under `resource.backends` in `rbs.yaml` (e.g. `vault`, `ca`, `hsm`); reserved names (`admin`, `attestation`, `resource`, `health`) are rejected"),
         ("repository_name" = String, Path, description = "Repository name (1-32 chars; only letters, digits, `_` and `-`)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_-]+$"),
         ("resource_type" = String, Path, description = "Resource type; must be in the provider's configured `allowed_resource_types` (e.g. `secret`, `cert`, `key`)"),
-        ("resource_name" = String, Path, description = "Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_.-]+$"),
+        ("resource_name" = String, Path, description = "Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`; the whole value must not be `.` or `..` — dot segments would escape the backend path namespace)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_.-]+$"),
     ),
     responses(
         (status = 502, description = "Resource backend error", body = ErrorBody),
@@ -201,7 +201,7 @@ pub async fn update_resource(
         ("res_provider" = String, Path, description = "Backend provider name; must be configured under `resource.backends` in `rbs.yaml` (e.g. `vault`, `ca`, `hsm`); reserved names (`admin`, `attestation`, `resource`, `health`) are rejected"),
         ("repository_name" = String, Path, description = "Repository name (1-32 chars; only letters, digits, `_` and `-`)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_-]+$"),
         ("resource_type" = String, Path, description = "Resource type; must be in the provider's configured `allowed_resource_types` (e.g. `secret`, `cert`, `key`)"),
-        ("resource_name" = String, Path, description = "Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_.-]+$"),
+        ("resource_name" = String, Path, description = "Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`; the whole value must not be `.` or `..` — dot segments would escape the backend path namespace)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_.-]+$"),
     ),
     responses(
         (status = 502, description = "Resource backend error", body = ErrorBody),
@@ -241,7 +241,7 @@ pub async fn delete_resource(
         ("res_provider" = String, Path, description = "Backend provider name; must be configured under `resource.backends` in `rbs.yaml` (e.g. `vault`, `ca`, `hsm`); reserved names (`admin`, `attestation`, `resource`, `health`) are rejected"),
         ("repository_name" = String, Path, description = "Repository name (1-32 chars; only letters, digits, `_` and `-`)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_-]+$"),
         ("resource_type" = String, Path, description = "Resource type; must be in the provider's configured `allowed_resource_types` (e.g. `secret`, `cert`, `key`)"),
-        ("resource_name" = String, Path, description = "Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_.-]+$"),
+        ("resource_name" = String, Path, description = "Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`; the whole value must not be `.` or `..` — dot segments would escape the backend path namespace)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_.-]+$"),
     ),
     responses(
         (status = 502, description = "Resource backend error", body = ErrorBody),
@@ -327,7 +327,7 @@ pub async fn list_resources(
         ("res_provider" = String, Path, description = "Backend provider name; must be configured under `resource.backends` in `rbs.yaml` (e.g. `vault`, `ca`, `hsm`); reserved names (`admin`, `attestation`, `resource`, `health`) are rejected"),
         ("repository_name" = String, Path, description = "Repository name (1-32 chars; only letters, digits, `_` and `-`)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_-]+$"),
         ("resource_type" = String, Path, description = "Resource type; must be in the provider's configured `allowed_resource_types` (e.g. `secret`, `cert`, `key`)"),
-        ("resource_name" = String, Path, description = "Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_.-]+$"),
+        ("resource_name" = String, Path, description = "Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`; the whole value must not be `.` or `..` — dot segments would escape the backend path namespace)", min_length = 1, max_length = 32, pattern = "^[A-Za-z0-9_.-]+$"),
     ),
     responses(
         (status = 202, description = "CA request pending; retry later", body = ErrorBody),

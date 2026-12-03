@@ -745,7 +745,7 @@ Security: **bearerAuth**, **attestAuth**
 | `res_provider` | path | string | yes | Backend provider name; must be configured under `resource.backends` in `rbs.yaml` (e.g. `vault`, `ca`, `hsm`); reserved names (`admin`, `attestation`, `resource`, `health`) are rejected |
 | `repository_name` | path | string | yes | Repository name (1-32 chars; only letters, digits, `_` and `-`) |
 | `resource_type` | path | string | yes | Resource type; must be in the provider's configured `allowed_resource_types` (e.g. `secret`, `cert`, `key`) |
-| `resource_name` | path | string | yes | Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`) |
+| `resource_name` | path | string | yes | Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`; the whole value must not be `.` or `..` — dot segments would escape the backend path namespace) |
 
 #### Responses
 
@@ -790,7 +790,7 @@ Security: **bearerAuth**
 | `res_provider` | path | string | yes | Backend provider name; must be configured under `resource.backends` in `rbs.yaml` (e.g. `vault`, `ca`, `hsm`); reserved names (`admin`, `attestation`, `resource`, `health`) are rejected |
 | `repository_name` | path | string | yes | Repository name (1-32 chars; only letters, digits, `_` and `-`) |
 | `resource_type` | path | string | yes | Resource type; must be in the provider's configured `allowed_resource_types` (e.g. `secret`, `cert`, `key`) |
-| `resource_name` | path | string | yes | Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`) |
+| `resource_name` | path | string | yes | Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`; the whole value must not be `.` or `..` — dot segments would escape the backend path namespace) |
 
 #### Request Body
 
@@ -870,7 +870,7 @@ Security: **bearerAuth**
 | `res_provider` | path | string | yes | Backend provider name; must be configured under `resource.backends` in `rbs.yaml` (e.g. `vault`, `ca`, `hsm`); reserved names (`admin`, `attestation`, `resource`, `health`) are rejected |
 | `repository_name` | path | string | yes | Repository name (1-32 chars; only letters, digits, `_` and `-`) |
 | `resource_type` | path | string | yes | Resource type; must be in the provider's configured `allowed_resource_types` (e.g. `secret`, `cert`, `key`) |
-| `resource_name` | path | string | yes | Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`) |
+| `resource_name` | path | string | yes | Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`; the whole value must not be `.` or `..` — dot segments would escape the backend path namespace) |
 
 #### Request Body
 
@@ -949,7 +949,7 @@ Security: **bearerAuth**
 | `res_provider` | path | string | yes | Backend provider name; must be configured under `resource.backends` in `rbs.yaml` (e.g. `vault`, `ca`, `hsm`); reserved names (`admin`, `attestation`, `resource`, `health`) are rejected |
 | `repository_name` | path | string | yes | Repository name (1-32 chars; only letters, digits, `_` and `-`) |
 | `resource_type` | path | string | yes | Resource type; must be in the provider's configured `allowed_resource_types` (e.g. `secret`, `cert`, `key`) |
-| `resource_name` | path | string | yes | Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`) |
+| `resource_name` | path | string | yes | Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`; the whole value must not be `.` or `..` — dot segments would escape the backend path namespace) |
 
 #### Responses
 
@@ -982,7 +982,7 @@ Security: **bearerAuth**, **attestAuth**
 | `res_provider` | path | string | yes | Backend provider name; must be configured under `resource.backends` in `rbs.yaml` (e.g. `vault`, `ca`, `hsm`); reserved names (`admin`, `attestation`, `resource`, `health`) are rejected |
 | `repository_name` | path | string | yes | Repository name (1-32 chars; only letters, digits, `_` and `-`) |
 | `resource_type` | path | string | yes | Resource type; must be in the provider's configured `allowed_resource_types` (e.g. `secret`, `cert`, `key`) |
-| `resource_name` | path | string | yes | Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`) |
+| `resource_name` | path | string | yes | Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`; the whole value must not be `.` or `..` — dot segments would escape the backend path namespace) |
 
 #### Responses
 
@@ -1036,7 +1036,7 @@ Operation ID: `retrieveResource`
 | `res_provider` | path | string | yes | Backend provider name; must be configured under `resource.backends` in `rbs.yaml` (e.g. `vault`, `ca`, `hsm`); reserved names (`admin`, `attestation`, `resource`, `health`) are rejected |
 | `repository_name` | path | string | yes | Repository name (1-32 chars; only letters, digits, `_` and `-`) |
 | `resource_type` | path | string | yes | Resource type; must be in the provider's configured `allowed_resource_types` (e.g. `secret`, `cert`, `key`) |
-| `resource_name` | path | string | yes | Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`) |
+| `resource_name` | path | string | yes | Resource name (1-32 chars; only letters, digits, `_`, `-` and `.`; the whole value must not be `.` or `..` — dot segments would escape the backend path namespace) |
 
 #### Request Body
 

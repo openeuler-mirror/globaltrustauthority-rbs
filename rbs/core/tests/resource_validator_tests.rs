@@ -86,6 +86,44 @@ fn test_resource_name_length_1_accepted() {
     assert!(result.is_ok());
 }
 
+/// UT-RV-033: resource_name "." / ".." (whole-segment dot value) -> Err(ParamInvalid).
+/// Such names splice into the Vault request URL path, where URL normalization
+/// resolves dot segments to the current/parent directory — path traversal out
+/// of the resource namespace. Dots inside a longer name stay valid.
+#[test]
+fn test_resource_name_dot_segment_rejected() {
+    let v = validator();
+    for name in [".", ".."] {
+        let result = v.validate_resource_name(name);
+        assert!(
+            matches!(
+                result,
+                Err(ResourceError::ParamInvalid { field: "resource_name" })
+            ),
+            "resource_name '{name}' must be rejected, got {result:?}"
+        );
+    }
+    // Dots inside a longer name remain valid.
+    assert!(v.validate_resource_name("a.b").is_ok());
+    assert!(v.validate_resource_name("..hidden").is_ok());
+}
+
+/// UT-RV-034: full URI with a "."/".." resource_name segment -> Err(ParamInvalid).
+#[test]
+fn test_validate_uri_dot_segment_resource_name_rejected() {
+    let v = validator();
+    for uri in ["/rbs/v0/vault/default/secret/..", "/rbs/v0/vault/default/secret/."] {
+        let result = v.validate_uri(uri);
+        assert!(
+            matches!(
+                result,
+                Err(ResourceError::ParamInvalid { field: "resource_name" })
+            ),
+            "uri '{uri}' must be rejected, got {result:?}"
+        );
+    }
+}
+
 // ===========================================================================
 // resource_type  (UT-RV-006 .. 008)
 // ===========================================================================

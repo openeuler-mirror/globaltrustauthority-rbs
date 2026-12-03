@@ -195,6 +195,45 @@ fn rest_https_key_file_too_long_panics() {
     config.validate();
 }
 
+// ── REST trusted_proxy ─────────────────────────────────────────────────────
+
+#[test]
+#[should_panic(expected = "rest.trusted_proxy.addrs[1] = 'proxy.example.com' is not a valid IP")]
+fn rest_trusted_proxy_unparsable_entry_panics() {
+    let mut config = base();
+    let rest = config.rest.as_mut().expect("rest");
+    rest.trusted_proxy.addrs = vec!["127.0.0.1".to_string(), "proxy.example.com".to_string()];
+    config.validate();
+}
+
+#[test]
+#[should_panic(expected = "rest.trusted_proxy.addrs[0] is empty")]
+fn rest_trusted_proxy_empty_entry_panics() {
+    let mut config = base();
+    let rest = config.rest.as_mut().expect("rest");
+    rest.trusted_proxy.addrs = vec!["  ".to_string()];
+    config.validate();
+}
+
+#[test]
+fn rest_trusted_proxy_valid_entries_and_empty_list_pass() {
+    // Valid mixed entries (bare IPv4/IPv6, socket forms) must pass startup validation.
+    let mut config = base();
+    let rest = config.rest.as_mut().expect("rest");
+    rest.trusted_proxy.addrs = vec![
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+        "10.0.0.5:8080".to_string(),
+        "[2001:db8::1]:9090".to_string(),
+    ];
+    config.validate();
+
+    // Empty list (trust no proxy) must also pass.
+    let mut config = base();
+    config.rest.as_mut().expect("rest").trusted_proxy.addrs = vec![];
+    config.validate();
+}
+
 // ── Attestation REST ───────────────────────────────────────────────────────
 
 #[test]
@@ -326,6 +365,14 @@ fn vault_empty_url_panics() {
 fn vault_url_too_long_panics() {
     let mut config = base();
     with_backend(&mut config, "v", vault(|cfg| cfg.url = format!("http://{}", "a".repeat(2100))));
+    config.validate();
+}
+
+#[test]
+#[should_panic(expected = "mount_path must not contain '.' or '..' segments")]
+fn vault_mount_path_dot_segment_panics() {
+    let mut config = base();
+    with_backend(&mut config, "v", vault(|cfg| cfg.mount_path = "secret/../sys".to_string()));
     config.validate();
 }
 

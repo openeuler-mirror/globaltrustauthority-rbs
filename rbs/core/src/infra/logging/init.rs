@@ -50,13 +50,7 @@ impl LoggerInner {
                 }
                 let file = OpenOptions::new().create(true).append(true).open(&path)?;
                 #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = config.file_mode & 0o777;
-                    let mut perms = file.metadata()?.permissions();
-                    perms.set_mode(mode);
-                    fs::set_permissions(&path, perms)?;
-                }
+                apply_file_mode(&path, config.file_mode)?;
                 let bytes_written = file.metadata()?.len();
                 return Ok(Self {
                     level_filter,
@@ -130,34 +124,38 @@ impl LoggerInner {
             let first = numbered_path(&path, 1);
             fs::rename(&path, &first)?;
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mode = self.config.rotation.file_mode & 0o777;
-                let mut perms = fs::metadata(&first)?.permissions();
-                perms.set_mode(mode);
-                fs::set_permissions(&first, perms)?;
-            }
+            apply_file_mode(&first, self.config.rotation.file_mode)?;
 
             if self.config.rotation.compression == RotationCompression::Gzip {
                 let gz_path = gz_path(&path, 1);
                 let data = fs::read(&first)?;
+                // Create with the rotated mode up front; `.mode()` is umask-masked,
+                // so the chmod below re-asserts it exactly.
+                #[cfg(unix)]
+                let gz_file = {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(self.config.rotation.file_mode & 0o777)
+                        .open(&gz_path)?
+                };
+                #[cfg(not(unix))]
                 let gz_file = File::create(&gz_path)?;
                 let mut enc = GzEncoder::new(gz_file, Compression::default());
                 enc.write_all(&data)?;
                 enc.finish()?;
+                // Same mode as the plain-archive branch above.
+                #[cfg(unix)]
+                apply_file_mode(&gz_path, self.config.rotation.file_mode)?;
                 fs::remove_file(&first)?;
             }
         }
 
         let file = OpenOptions::new().create(true).append(true).open(&path)?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = self.config.file_mode & 0o777;
-            let mut perms = file.metadata()?.permissions();
-            perms.set_mode(mode);
-            fs::set_permissions(&path, perms)?;
-        }
+        apply_file_mode(&path, self.config.file_mode)?;
         self.bytes_written = file.metadata()?.len();
         self.active_file = Some(file);
         Ok(())
@@ -170,6 +168,15 @@ fn numbered_path(base: &Path, n: u32) -> PathBuf {
 
 fn gz_path(base: &Path, n: u32) -> PathBuf {
     PathBuf::from(format!("{}.{}.gz", base.display(), n))
+}
+
+/// Force a logger-created file to the configured mode instead of the umask default (log content may carry secrets).
+#[cfg(unix)]
+fn apply_file_mode(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_mode(mode & 0o777);
+    fs::set_permissions(path, perms)
 }
 
 fn format_timestamp(time: &SystemTime) -> String {
@@ -304,6 +311,8 @@ fn parse_level_filter(s: &str) -> log::LevelFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use rbs_api_types::config::LogRotationConfig;
 
     fn plain_config() -> LoggingConfig {
         LoggingConfig { format: "text".to_string(), ..LoggingConfig::default() }
@@ -431,6 +440,70 @@ mod tests {
         inner.rotate_current_file().expect("rotation must recreate a missing log file");
         assert!(path.exists(), "rotation must create a fresh active log file");
         assert!(!numbered_path(&path, 1).exists(), "nothing to archive when the active file is missing");
+    }
+
+    /// Rotated plain archives carry `rotation.file_mode` (regression guard
+    /// for the shared `apply_file_mode` path).
+    #[cfg(unix)]
+    #[test]
+    fn rotate_current_file_applies_rotation_file_mode_to_plain_archive() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("rot-plain.log");
+        fs::write(&path, "line\n").expect("seed active file");
+        let mut inner = LoggerInner {
+            level_filter: log::LevelFilter::Info,
+            active_file: None,
+            bytes_written: 0,
+            path: Some(path.clone()),
+            config: LoggingConfig {
+                enable_rotation: true,
+                rotation: LogRotationConfig {
+                    file_mode: 0o440,
+                    ..LogRotationConfig::default()
+                },
+                ..LoggingConfig::default()
+            },
+        };
+        inner.rotate_current_file().expect("plain rotation must succeed");
+        let first = numbered_path(&path, 1);
+        assert!(first.exists(), "rotation must produce the plain archive");
+        let mode = fs::metadata(&first).expect("archive metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o440, "plain archive must carry rotation.file_mode, got {:o}", mode);
+    }
+
+    /// Gzip archives must carry `rotation.file_mode` too — a fresh `File::create`
+    /// would otherwise land with umask-default permissions.
+    #[cfg(unix)]
+    #[test]
+    fn rotate_current_file_applies_rotation_file_mode_to_gzip_archive() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("rot-gz.log");
+        fs::write(&path, "line\n").expect("seed active file");
+        let mut inner = LoggerInner {
+            level_filter: log::LevelFilter::Info,
+            active_file: None,
+            bytes_written: 0,
+            path: Some(path.clone()),
+            config: LoggingConfig {
+                enable_rotation: true,
+                rotation: LogRotationConfig {
+                    compression: RotationCompression::Gzip,
+                    file_mode: 0o440,
+                    ..LogRotationConfig::default()
+                },
+                ..LoggingConfig::default()
+            },
+        };
+        inner.rotate_current_file().expect("gzip rotation must succeed");
+        let gz = gz_path(&path, 1);
+        assert!(gz.exists(), "rotation must produce the gzip archive");
+        assert!(!numbered_path(&path, 1).exists(), "the plain archive is replaced by the gz archive");
+        let mode = fs::metadata(&gz).expect("gz archive metadata").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o440, "gz archive must carry rotation.file_mode, got {:o}", mode);
     }
 
     /// The JSON branch keeps the same forged message inside one parseable

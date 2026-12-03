@@ -25,9 +25,28 @@ def test_create_resource_registers_existing_backend_secret(rbs_api: Any) -> None
     assert "additional_info" not in response.json()
 
 
-@pytest.mark.parametrize("path", ["vault/default/secret", "vault/default/secret/name/extra", "vault/bad.name/secret/name", "vault/default/unknown/name", "unknown/default/secret/name"], ids=["too-few-segments", "too-many-segments", "repository-characters", "resource-type", "provider"])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "vault/default/secret",
+        "vault/default/secret/name/extra",
+        "vault/bad.name/secret/name",
+        "vault/default/unknown/name",
+        "unknown/default/secret/name",
+        "vault/default/secret/%2e%2e",
+        "vault/default/secret/%2e",
+    ],
+    ids=["too-few-segments", "too-many-segments", "repository-characters", "resource-type", "provider", "dot-dot-name", "dot-name"],
+)
 def test_create_resource_validates_every_uri_component(rbs_api: Any, path: str) -> None:
-    """Reject invalid URI cardinality, repository, type, and provider components."""
+    """Reject invalid URI cardinality, repository, type, provider, and dot-segment names.
+
+    The dot-segment cases are percent-encoded (`%2e%2e` / `%2e`) because HTTP
+    clients normalize literal `..` out of the URL before sending: after
+    server-side decoding the name is the whole segment `..` / `.`, which would
+    otherwise splice into the Vault request path and traverse out of the
+    resource namespace.
+    """
     with httpx.Client(trust_env=False) as client:
         policy = create_policy(client, rbs_api)
         response = client.post(f"{rbs_api.base_url}/rbs/v0/{path}", headers=rbs_api.admin_headers, json={"policy_id": policy["policy_id"]})

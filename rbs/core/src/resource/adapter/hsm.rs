@@ -7,7 +7,7 @@ use cryptoki::object::{Attribute, AttributeType, ObjectClass, ObjectHandle};
 use cryptoki::session::{Session, UserType};
 use cryptoki::slot::Slot;
 use cryptoki::types::AuthPin;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::resource::adapter::{BackendCapabilities, ResourceBackend};
@@ -22,6 +22,48 @@ const HSM_SESSION_POOL_CAPACITY: usize = 8;
 /// is required (enforced by `validation.rs` at startup).
 const HSM_ALLOWED_RESOURCE_TYPES: &[&str] = &["key", "secret"];
 
+/// Shared PKCS#11 state, `Arc`-shared into blocking tasks; `Session` is Send-only (moves by ownership, never shared).
+struct HsmInner {
+    pkcs11: Pkcs11,
+    slot: Slot,
+    pin: Zeroizing<String>,
+    /// Per-operation deadline (config `hsm.timeout`).
+    timeout: Duration,
+    sessions: Mutex<Vec<Session>>,
+    semaphore: Arc<Semaphore>,
+}
+
+impl HsmInner {
+    /// Blocking FFI — call only inside a blocking task (see `with_session`).
+    fn take_or_open_session(&self) -> Result<Session, ResourceError> {
+        // Try to reuse an existing session from the pool
+        if let Some(session) = self.sessions.lock().map_err(|e| ResourceError::BackendError {
+            detail: format!("HsmBackend sessions lock error: {e}"),
+        })?.pop() {
+            return Ok(session);
+        }
+
+        // Open a new session and login
+        let session = self.pkcs11.open_rw_session(self.slot).map_err(|e| {
+            log::error!("HsmBackend: C_OpenSession failed: {}", e);
+            ResourceError::BackendError { detail: "PKCS#11 open_session failed".to_string() }
+        })?;
+        let pin = AuthPin::new(self.pin.as_str().to_string());
+        session.login(UserType::User, Some(&pin)).map_err(|e| {
+            log::error!("HsmBackend: C_Login failed: {}", e);
+            ResourceError::BackendError { detail: "PKCS#11 login failed".to_string() }
+        })?;
+        Ok(session)
+    }
+
+    /// Return a session to the pool for reuse.
+    fn pool_session(&self, session: Session) {
+        if let Ok(mut pool) = self.sessions.lock() {
+            pool.push(session);
+        }
+    }
+}
+
 /// HSM (PKCS#11) backend adapter.
 ///
 /// Stores key material as opaque CKO_DATA blobs in an HSM token via PKCS#11.
@@ -32,17 +74,15 @@ const HSM_ALLOWED_RESOURCE_TYPES: &[&str] = &["key", "secret"];
 /// module cannot be loaded, initialized, or the slot cannot be found,
 /// `HsmBackend::new` returns an `Err`, preventing the service from starting
 /// in a half-ready state (SR-001 §5.2).
+///
+/// All PKCS#11 FFI runs on the blocking pool via `with_session` — never
+/// directly on an actix/tokio worker — bounded by the configured `timeout`.
 pub struct HsmBackend {
     module_path: String,
     slot_label: String,
-    pkcs11: Pkcs11,
-    slot: Slot,
-    pin: Zeroizing<String>,
+    inner: Arc<HsmInner>,
     allowed_resource_types: Vec<String>,
     max_key_bytes: usize,
-    timeout: Duration,
-    sessions: Mutex<Vec<Session>>,
-    semaphore: Arc<Semaphore>,
 }
 
 impl fmt::Debug for HsmBackend {
@@ -53,7 +93,7 @@ impl fmt::Debug for HsmBackend {
             .field("pin", &"[redacted]")
             .field("allowed_resource_types", &self.allowed_resource_types)
             .field("max_key_bytes", &self.max_key_bytes)
-            .field("timeout", &self.timeout)
+            .field("timeout", &self.inner.timeout)
             .finish()
     }
 }
@@ -107,58 +147,66 @@ impl HsmBackend {
         Ok(Self {
             module_path: cfg.module_path.clone(),
             slot_label: cfg.slot.label.clone(),
-            pkcs11,
-            slot,
-            pin: Zeroizing::new(pin),
+            inner: Arc::new(HsmInner {
+                pkcs11,
+                slot,
+                pin: Zeroizing::new(pin),
+                timeout: Duration::from_secs(cfg.timeout as u64),
+                sessions: Mutex::new(Vec::new()),
+                semaphore: Arc::new(Semaphore::new(HSM_SESSION_POOL_CAPACITY)),
+            }),
             allowed_resource_types: cfg.allowed_resource_types.clone(),
             max_key_bytes: cfg.max_key_bytes as usize,
-            timeout: Duration::from_secs(cfg.timeout as u64),
-            sessions: Mutex::new(Vec::new()),
-            semaphore: Arc::new(Semaphore::new(HSM_SESSION_POOL_CAPACITY)),
         })
     }
 
-    /// Acquire a PKCS#11 session from the pool or open a new one.
-    ///
-    /// Returns the session paired with an `OwnedSemaphorePermit` whose
-    /// lifetime bounds the borrowed session. The caller must hold the permit
-    /// until `release_session` returns, so `HSM_SESSION_POOL_CAPACITY` truly
-    /// limits concurrent open sessions instead of being released the instant
-    /// the session is handed out.
-    async fn acquire_session(&self) -> Result<(Session, OwnedSemaphorePermit), ResourceError> {
-        // Acquire semaphore permit (bounded concurrency). The permit travels
-        // with the session and is dropped by the caller after release_session,
-        // bounding concurrent sessions for the whole borrow, not just the open.
-        let permit = self.semaphore.clone().acquire_owned().await.map_err(|e| ResourceError::BackendError {
-            detail: format!("HsmBackend semaphore error: {e}"),
-        })?;
-
-        // Try to reuse an existing session from the pool
-        if let Some(session) = self.sessions.lock().map_err(|e| ResourceError::BackendError {
-            detail: format!("HsmBackend sessions lock error: {e}"),
-        })?.pop() {
-            return Ok((session, permit));
-        }
-
-        // Open a new session and login
-        let session = self.pkcs11.open_rw_session(self.slot.clone()).map_err(|e| {
-            log::error!("HsmBackend: C_OpenSession failed: {}", e);
-            ResourceError::BackendError { detail: "PKCS#11 open_session failed".to_string() }
-        })?;
-        let pin = AuthPin::new(self.pin.as_str().to_string());
-        session.login(UserType::User, Some(&pin)).map_err(|e| {
-            log::error!("HsmBackend: C_Login failed: {}", e);
-            ResourceError::BackendError { detail: "PKCS#11 login failed".to_string() }
-        })?;
-        Ok((session, permit))
+    /// Run `f` with a session on the blocking pool, bounded by `timeout` — PKCS#11 is a
+    /// blocking C API and must never pin an actix worker. The permit moves into the
+    /// task so the concurrency cap covers the real FFI lifetime even after a caller timeout.
+    async fn with_session<T, F>(&self, f: F) -> Result<T, ResourceError>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Session) -> Result<T, ResourceError> + Send + 'static,
+    {
+        let inner = Arc::clone(&self.inner);
+        let fut = async move {
+            let permit = inner.semaphore.clone().acquire_owned().await.map_err(|e| {
+                ResourceError::BackendError { detail: format!("HsmBackend semaphore error: {e}") }
+            })?;
+            let task_inner = Arc::clone(&inner);
+            tokio::task::spawn_blocking(move || {
+                // Holds the concurrency slot for the whole FFI call.
+                let _permit = permit;
+                let session = task_inner.take_or_open_session()?;
+                let result = f(&session);
+                match result {
+                    Ok(v) => {
+                        // Pool only healthy sessions; an errored one is dropped (closes on drop).
+                        task_inner.pool_session(session);
+                        Ok(v)
+                    }
+                    Err(e) => Err(e),
+                }
+            })
+            .await
+            .map_err(|e| ResourceError::BackendError {
+                detail: format!("HsmBackend blocking task failed: {e}"),
+            })?
+        };
+        run_with_timeout(self.inner.timeout, fut).await
     }
+}
 
-    /// Return a session to the pool for reuse.
-    fn release_session(&self, session: Session) {
-        if let Ok(mut pool) = self.sessions.lock() {
-            pool.push(session);
-        }
-    }
+/// Bound one HSM operation by `timeout`, mapping expiry to `BackendError`; FFI-free for unit tests.
+async fn run_with_timeout<T, F>(timeout: Duration, fut: F) -> Result<T, ResourceError>
+where
+    F: std::future::Future<Output = Result<T, ResourceError>>,
+{
+    tokio::time::timeout(timeout, fut)
+        .await
+        .unwrap_or_else(|_| Err(ResourceError::BackendError {
+            detail: format!("PKCS#11 operation timed out after {}s", timeout.as_secs()),
+        }))
 }
 
 /// Build the PKCS#11 CKA_LABEL from the full resource descriptor so that
@@ -205,41 +253,39 @@ impl ResourceBackend for HsmBackend {
             );
             return Err(ResourceError::ParamInvalid { field: "content" });
         }
-        let (session, _permit) = self.acquire_session().await?;
-        // Replace existing object: destroy then create (idempotent put)
-        if let Some(handle) = find_object_by_label(&session, &object_label(desc))? {
-            session.destroy_object(handle).map_err(|e| {
-                log::error!("HsmBackend: C_DestroyObject failed during put: {}", e);
-                ResourceError::BackendError { detail: "PKCS#11 destroy_object failed".to_string() }
-            })?;
-        }
-        // Create object with CKO_DATA (D11: unified opaque blob storage).
-        // The Value attribute holds the write path's only un-zeroized copy of
-        // the key material (the Service layer zeroes its own buffer after the
-        // backend call): cryptoki only borrows the template for C_CreateObject,
-        // so the Vec inside Attribute::Value is still ours to clear afterwards —
-        // mirroring the read path's Zeroizing guarantee. Clear on both the
-        // success and failure paths, before the template is dropped.
-        let mut template = vec![
-            Attribute::Class(ObjectClass::DATA),
-            Attribute::Label(object_label(desc).into_bytes()),
-            Attribute::Value(data.to_vec()),
-            Attribute::Token(true),
-        ];
-        let created = session.create_object(&template);
-        for attr in template.iter_mut() {
-            if let Attribute::Value(bytes) = attr {
-                bytes.zeroize();
+        let label = object_label(desc);
+        // Owned copy for the 'static task; zeroized on drop.
+        let value = Zeroizing::new(data.to_vec());
+        self.with_session(move |session| {
+            // Replace existing object: destroy then create (idempotent put)
+            if let Some(handle) = find_object_by_label(session, &label)? {
+                session.destroy_object(handle).map_err(|e| {
+                    log::error!("HsmBackend: C_DestroyObject failed during put: {}", e);
+                    ResourceError::BackendError { detail: "PKCS#11 destroy_object failed".to_string() }
+                })?;
             }
-        }
-        created.map_err(|e| {
-            log::error!("HsmBackend: C_CreateObject failed: {}", e);
-            ResourceError::BackendError { detail: "PKCS#11 create_object failed".to_string() }
-        })?;
-        self.release_session(session);
-        // _permit drops here, releasing the semaphore permit AFTER the session
-        // has been returned, keeping the borrow bounded for its full lifetime.
-        Ok(())
+            // Create object with CKO_DATA (D11: unified opaque blob storage).
+            // Attribute::Value holds a transient key-material copy; cryptoki only borrows
+            // the template, so clear it on success and failure paths before the template drops.
+            let mut template = vec![
+                Attribute::Class(ObjectClass::DATA),
+                Attribute::Label(label.as_bytes().to_vec()),
+                Attribute::Value((*value).clone()),
+                Attribute::Token(true),
+            ];
+            let created = session.create_object(&template);
+            for attr in template.iter_mut() {
+                if let Attribute::Value(bytes) = attr {
+                    bytes.zeroize();
+                }
+            }
+            created.map_err(|e| {
+                log::error!("HsmBackend: C_CreateObject failed: {}", e);
+                ResourceError::BackendError { detail: "PKCS#11 create_object failed".to_string() }
+            })?;
+            Ok(())
+        })
+        .await
     }
 
     async fn get_resource_content(
@@ -248,34 +294,37 @@ impl ResourceBackend for HsmBackend {
         _opts: GetResourceOptions,
     ) -> Result<Zeroizing<Vec<u8>>, ResourceError> {
         // HSM does not use CSR — opts.csr_der is intentionally ignored.
-        let (session, _permit) = self.acquire_session().await?;
-        let handle = find_object_by_label(&session, &object_label(desc))?
-            .ok_or_else(|| ResourceError::BackendNotFound)?;
-        let attrs = session.get_attributes(handle, &[AttributeType::Value]).map_err(|e| {
-            log::error!("HsmBackend: C_GetAttributeValue failed: {}", e);
-            ResourceError::BackendError { detail: "PKCS#11 get_attributes failed".to_string() }
-        })?;
-        self.release_session(session);
-        drop(_permit);
-        for attr in attrs {
-            if let Attribute::Value(bytes) = attr {
-                return Ok(Zeroizing::new(bytes));
+        let label = object_label(desc);
+        self.with_session(move |session| {
+            let handle = find_object_by_label(session, &label)?
+                .ok_or_else(|| ResourceError::BackendNotFound)?;
+            let attrs = session.get_attributes(handle, &[AttributeType::Value]).map_err(|e| {
+                log::error!("HsmBackend: C_GetAttributeValue failed: {}", e);
+                ResourceError::BackendError { detail: "PKCS#11 get_attributes failed".to_string() }
+            })?;
+            for attr in attrs {
+                if let Attribute::Value(bytes) = attr {
+                    return Ok(Zeroizing::new(bytes));
+                }
             }
-        }
-        Err(ResourceError::BackendNotFound)
+            Err(ResourceError::BackendNotFound)
+        })
+        .await
     }
 
     /// Idempotent: destroy the object if present, otherwise Ok.
     async fn delete_resource(&self, desc: &ResourceDesc) -> Result<(), ResourceError> {
-        let (session, _permit) = self.acquire_session().await?;
-        if let Some(handle) = find_object_by_label(&session, &object_label(desc))? {
-            session.destroy_object(handle).map_err(|e| {
-                log::error!("HsmBackend: C_DestroyObject failed: {}", e);
-                ResourceError::BackendError { detail: "PKCS#11 destroy_object failed".to_string() }
-            })?;
-        }
-        self.release_session(session);
-        Ok(())
+        let label = object_label(desc);
+        self.with_session(move |session| {
+            if let Some(handle) = find_object_by_label(session, &label)? {
+                session.destroy_object(handle).map_err(|e| {
+                    log::error!("HsmBackend: C_DestroyObject failed: {}", e);
+                    ResourceError::BackendError { detail: "PKCS#11 destroy_object failed".to_string() }
+                })?;
+            }
+            Ok(())
+        })
+        .await
     }
 }
 
@@ -340,6 +389,48 @@ mod tests {
         let result = HsmBackend::new(&c);
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("invalid resource_type"));
+    }
+
+    /// HsmInner must be Send+Sync: Arc-shared into spawn_blocking and across workers.
+    #[test]
+    fn hsm_inner_is_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<HsmInner>();
+    }
+
+    /// Timeout fallback: a slow operation yields BackendError, not a hung caller.
+    #[tokio::test]
+    async fn run_with_timeout_maps_slow_operation_to_backend_error() {
+        let err = run_with_timeout(Duration::from_millis(20), async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            Ok::<(), ResourceError>(())
+        })
+        .await
+        .expect_err("slow operation must time out");
+        match err {
+            ResourceError::BackendError { detail } => {
+                assert!(detail.contains("timed out"), "unexpected detail: {detail}");
+            }
+            other => panic!("expected BackendError, got {other:?}"),
+        }
+    }
+
+    /// Under the deadline, success and inner errors pass through unchanged.
+    #[tokio::test]
+    async fn run_with_timeout_forwards_success_and_failure() {
+        let ok: u32 = run_with_timeout(Duration::from_secs(5), async { Ok::<u32, ResourceError>(7) })
+            .await
+            .expect("fast operation must succeed");
+        assert_eq!(ok, 7);
+        let err = run_with_timeout(Duration::from_secs(5), async {
+            Err::<(), ResourceError>(ResourceError::BackendNotFound)
+        })
+        .await
+        .expect_err("inner error must propagate");
+        assert!(
+            matches!(err, ResourceError::BackendNotFound),
+            "error must not be rewritten, got {err:?}"
+        );
     }
 
     // External-module tests use an isolated SoftHSM2 token.

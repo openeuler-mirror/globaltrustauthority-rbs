@@ -29,6 +29,8 @@ rest:
     burst: null            # bucket capacity; default = requests_per_sec when null or omitted
   # When RBS is behind a trusted proxy, list its peer IPs here. Client IP for rate limit and audit
   # is then taken from Forwarded / X-Forwarded-For; otherwise the direct peer is used (no spoofing).
+  # Each entry must be an IP or ip:port (e.g. "127.0.0.1", "::1"); empty/unparsable entries fail
+  # startup. An empty list trusts no proxy.
   trusted_proxy:
     addrs: []   # e.g. ["127.0.0.1", "::1"] for a local reverse proxy
 

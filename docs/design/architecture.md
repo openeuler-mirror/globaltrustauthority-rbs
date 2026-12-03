@@ -607,7 +607,7 @@ RBS enforces **default deny** on Bearer JWT and Attest token paths (action/owner
 | Unauthorized administrators | Bearer + `admin_policy.rego` / role checks |
 | Backend leakage | Plaintext only after auth; JWE before client response |
 | Network attackers | HTTPS when `rest.https.enabled`; trusted proxy for client IP |
-| DoS / abuse | Unauthenticated `GET .../challenge`, `POST .../attest`, and `POST .../retrieve` (inline attest fan-out to GTA) — mitigate via `per-ip-rate-limit` + runtime rate limit config. Request URIs (path + query) are capped at 2048 bytes by the fixed compile-time constant `DEFAULT_MAX_URI_LEN` (not configurable in `RestConfig`); longer URIs are rejected with `414 URI Too Long` (JSON `ErrorBody`) before routing and auth |
+| DoS / abuse | Unauthenticated `GET .../challenge`, `POST .../attest`, and `POST .../retrieve` (inline attest fan-out to GTA) — mitigate via `per-ip-rate-limit` + runtime rate limit config. Request URIs (path + query) are capped at 2048 bytes by the fixed compile-time constant `DEFAULT_MAX_URI_LEN` (not configurable in `RestConfig`); longer URIs are rejected with `414 URI Too Long` (JSON `ErrorBody`) before routing and auth. HSM (PKCS#11) calls never run on an actix worker: FFI runs on the blocking pool bounded by `resource.backends.hsm.timeout` (default 30 s) |
 | Remote attestation trust chain | GTA REST provider (default), built-in stub, provider selection, trust assumptions |
 
 ### Authentication dual-path
@@ -667,8 +667,9 @@ flowchart LR
 | Control | Mechanism |
 |---------|-----------|
 | **Transport** | HTTPS when `rest.https.enabled` (OpenSSL cert/key); plain HTTP valid for dev |
-| **Trusted proxy** | `rest.trusted_proxy.addrs` for client IP behind reverse proxies |
+| **Trusted proxy** | `rest.trusted_proxy.addrs` for client IP behind reverse proxies; entries validated as IP/`ip:port` at startup (invalid entries fail fast instead of silently never matching) |
 | **Rate limiting** | Compile-time `per-ip-rate-limit` + runtime `rest.rate_limit.enabled`, `requests_per_sec`, `burst` |
+| **HSM timeouts** | `resource.backends.hsm.timeout` (default `30`, `1..=3600`): PKCS#11 FFI runs on the blocking pool (never on an actix worker) and each operation — including the session-slot wait — is bounded by this deadline; expiry fails the request with a backend error |
 | **GTA retries** | `attestation.*.rest.retries` (default `3`, fixed 5 s interval) applies to runtime attestation calls only — `GET /challenge` and `POST /attest` retry on GTA 5xx and transport errors. Management proxy calls (`/rbs/v0/attestation/...`) never retry: management writes are not idempotent, so failures surface to the caller, who may verify manually (e.g. GET the entity) before retrying |
 | **Secret handling** | No sensitive log output; protect backend credentials; restrict protected resource exposure |
 | **Auditability** | Logging: startup, admin ops, auth failures, policy/resource decisions, backend errors |
@@ -738,7 +739,7 @@ flowchart TD
 | Class | Mount | Paths | Actix pattern | Validation |
 |-------|-------|-------|---------------|------------|
 | **Fixed v0** | `routes/mod.rs` under `/rbs/v0` | `/challenge`, `/attest`, `/attestation/{as_provider}/{type}[/{id}]`, `/attestation/{type}[/{id}]`, `/resource` (user-scoped resource list), `/resource/policy[/{policy_id}]`, `/users[/{username}]` | Exact routes | Attestation management routes registered before wildcard; `attestation` prefix excluded from `is_resource_get_path` to prevent Attest token bypass; the `/resource` list path is excluded too (Bearer-only — Attest tokens carry no user subject) |
-| **Wildcard v0** | Same file, **last** | `/rbs/v0/{res_provider}/{repository_name}/{resource_type}/{resource_name}` (+ `GET .../info`, `POST .../retrieve`, CRUD) | `/{uri:.+}` | Four-segment shape enforced in `rbs/core`; reserved `res_provider` values (`admin`, `attestation`, `resource`, `health`) rejected to avoid shadowing system paths |
+| **Wildcard v0** | Same file, **last** | `/rbs/v0/{res_provider}/{repository_name}/{resource_type}/{resource_name}` (+ `GET .../info`, `POST .../retrieve`, CRUD) | `/{uri:.+}` | Four-segment shape enforced in `rbs/core`; reserved `res_provider` values (`admin`, `attestation`, `resource`, `health`) rejected to avoid shadowing system paths; `resource_name` must not be the whole-segment value `.` or `..` — the Vault adapter additionally asserts the built request path contains no dot segment (URL normalization would otherwise traverse out of the resource namespace) |
 | **Version** | `server/http.rs` on `/rbs` | `GET /rbs/version` | Exact route | Not under `v0` |
 
 ### Authentication by route class
