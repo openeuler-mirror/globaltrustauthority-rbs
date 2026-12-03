@@ -118,10 +118,34 @@ impl VaultBackend {
         }
     }
 
+    /// Reject dot-segments ("." / "..") in the segments spliced into the Vault URL:
+    /// they survive URL normalization as parent-directory references (path traversal).
+    /// mount_path is startup-validated, so a dot-segment there is a server config fault
+    /// (BackendError, never a client 400); request-URI segments report their own field.
+    fn ensure_no_dot_segments(mount: &str, desc: &ResourceDesc) -> Result<(), ResourceError> {
+        if let Some(seg) = mount.split('/').find(|seg| *seg == "." || *seg == "..") {
+            log::error!("Vault mount_path '{}' contains dot-segment '{seg}': server-side configuration fault", mount);
+            return Err(ResourceError::BackendError {
+                detail: format!("mount_path contains dot-segment '{seg}'"),
+            });
+        }
+        for (value, field) in [
+            (desc.repository_name.as_str(), "repository_name"),
+            (desc.resource_type.as_str(), "resource_type"),
+            (desc.resource_name.as_str(), "resource_name"),
+        ] {
+            if let Some(seg) = value.split('/').find(|seg| *seg == "." || *seg == "..") {
+                log::error!("Vault request path field '{field}' value '{value}' contains dot-segment '{seg}'; refusing to build request URL");
+                return Err(ResourceError::ParamInvalid { field });
+            }
+        }
+        Ok(())
+    }
+
     /// Build the Vault API path for the given resource descriptor.
-    fn build_vault_path(&self, desc: &ResourceDesc) -> String {
+    fn build_vault_path(&self, desc: &ResourceDesc) -> Result<String, ResourceError> {
         let mount = self.mount_path.trim_matches('/');
-        match self.kv_version.as_str() {
+        let path = match self.kv_version.as_str() {
             "v2" => format!(
                 "/v1/{}/data/{}/{}/{}",
                 mount, desc.repository_name, desc.resource_type, desc.resource_name
@@ -130,13 +154,15 @@ impl VaultBackend {
                 "/v1/{}/{}/{}/{}",
                 mount, desc.repository_name, desc.resource_type, desc.resource_name
             ),
-        }
+        };
+        Self::ensure_no_dot_segments(mount, desc)?;
+        Ok(path)
     }
 
     /// Build the Vault metadata check path.
-    fn build_check_path(&self, desc: &ResourceDesc) -> String {
+    fn build_check_path(&self, desc: &ResourceDesc) -> Result<String, ResourceError> {
         let mount = self.mount_path.trim_matches('/');
-        match self.kv_version.as_str() {
+        let path = match self.kv_version.as_str() {
             "v2" => format!(
                 "/v1/{}/metadata/{}/{}/{}",
                 mount, desc.repository_name, desc.resource_type, desc.resource_name
@@ -145,7 +171,9 @@ impl VaultBackend {
                 "/v1/{}/{}/{}/{}",
                 mount, desc.repository_name, desc.resource_type, desc.resource_name
             ),
-        }
+        };
+        Self::ensure_no_dot_segments(mount, desc)?;
+        Ok(path)
     }
 
     /// Issue a GET with retry semantics mirroring the GTA attestation adapter:
@@ -231,7 +259,7 @@ impl ResourceBackend for VaultBackend {
     /// Verify the referenced Vault secret already exists. Returns `Ok(true)`
     /// when the metadata path responds 200, `Ok(false)` on 404.
     async fn check_resource_exists(&self, desc: &ResourceDesc) -> Result<bool, ResourceError> {
-        let check_path = self.build_check_path(desc);
+        let check_path = self.build_check_path(desc)?;
         let url = format!("{}{}", self.url.trim_end_matches('/'), check_path);
 
         log::debug!("Vault check_resource_exists: GET {}", url);
@@ -255,7 +283,7 @@ impl ResourceBackend for VaultBackend {
         desc: &ResourceDesc,
         _opts: GetResourceOptions,
     ) -> Result<Zeroizing<Vec<u8>>, ResourceError> {
-        let data_path = self.build_vault_path(desc);
+        let data_path = self.build_vault_path(desc)?;
         let url = format!("{}{}", self.url.trim_end_matches('/'), data_path);
 
         log::debug!("Vault get_resource_content: GET {}", url);
@@ -568,6 +596,77 @@ mod tests {
         cfg.allowed_resource_types = vec!["key".to_string()];
         let err = VaultBackend::new(&cfg).err().expect("must reject");
         assert!(err.contains("invalid resource_type"), "unexpected error: {err}");
+    }
+
+    /// Valid descriptors build the documented KV v2 data/metadata paths.
+    #[test]
+    fn ut_vb_build_paths_ok() {
+        let backend = VaultBackend::new(&cfg("http://127.0.0.1:8200", 0)).expect("init");
+        assert_eq!(backend.build_vault_path(&desc()).unwrap(), DATA_PATH);
+        assert_eq!(backend.build_check_path(&desc()).unwrap(), CHECK_PATH);
+        // Dots inside a longer name are legitimate (e.g. "cert.pem").
+        let mut d = desc();
+        d.resource_name = "cert.pem".to_string();
+        assert!(backend.build_vault_path(&d).is_ok());
+        assert!(backend.build_check_path(&d).is_ok());
+    }
+
+    /// Defense-in-depth: '.'/'..' segments in the built path are rejected, never sent to Vault.
+    #[test]
+    fn ut_vb_build_paths_reject_dot_segments() {
+        let backend = VaultBackend::new(&cfg("http://127.0.0.1:8200", 0)).expect("init");
+
+        for name in [".", ".."] {
+            let mut d = desc();
+            d.resource_name = name.to_string();
+            assert!(
+                matches!(backend.build_vault_path(&d), Err(ResourceError::ParamInvalid { field: "resource_name" })),
+                "resource_name '{name}' must be rejected"
+            );
+            assert!(
+                matches!(backend.build_check_path(&d), Err(ResourceError::ParamInvalid { field: "resource_name" })),
+                "resource_name '{name}' must be rejected on the check path"
+            );
+        }
+
+        // A dot-segment in repository_name is a client fault on that field, not resource_name.
+        let mut d = desc();
+        d.repository_name = "..".to_string();
+        assert!(matches!(backend.build_vault_path(&d), Err(ResourceError::ParamInvalid { field: "repository_name" })));
+
+        // A dot-segment inside mount_path is a server config fault (BackendError), not a client 400.
+        let mut c = cfg("http://127.0.0.1:8200", 0);
+        c.mount_path = "secret/../sys".to_string();
+        let backend = VaultBackend::new(&c).expect("init");
+        assert!(matches!(backend.build_vault_path(&desc()), Err(ResourceError::BackendError { .. })));
+        assert!(matches!(backend.build_check_path(&desc()), Err(ResourceError::BackendError { .. })));
+    }
+
+    /// A dot-segment resource_name is rejected before any HTTP request is issued.
+    #[tokio::test]
+    async fn ut_vb_dot_segment_name_rejected_before_http_request() {
+        let server = MockServer::start().await;
+        // Catch-all mock with zero expected calls: any request fails verification.
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let backend = VaultBackend::new(&cfg(&server.uri(), 0)).expect("init");
+        let mut d = desc();
+        d.resource_name = "..".to_string();
+        let result = backend.get_resource_content(&d, GetResourceOptions { csr_der: None }).await;
+        assert!(
+            matches!(result, Err(ResourceError::ParamInvalid { field: "resource_name" })),
+            "expected ParamInvalid, got {result:?}"
+        );
+        let result = backend.check_resource_exists(&d).await;
+        assert!(
+            matches!(result, Err(ResourceError::ParamInvalid { field: "resource_name" })),
+            "expected ParamInvalid, got {result:?}"
+        );
+        server.verify().await;
     }
 
     #[tokio::test]

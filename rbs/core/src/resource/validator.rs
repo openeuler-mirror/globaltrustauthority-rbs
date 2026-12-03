@@ -102,6 +102,15 @@ impl ResourceValidator {
             log::error!("Resource validation failed: resource_name '{}' length out of range (1..{})", name, self.config.max_resource_name_len);
             return Err(ResourceError::ParamInvalid { field: "resource_name" });
         }
+        // Reject whole-segment '.'/'..': the Vault backend splices resource_name into a URL
+        // path where dot segments resolve to the parent directory (path traversal).
+        if name == "." || name == ".." {
+            log::error!(
+                "Resource validation failed: resource_name '{}' must not be the whole-segment value '.' or '..'",
+                name
+            );
+            return Err(ResourceError::ParamInvalid { field: "resource_name" });
+        }
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.') {
             log::error!("Resource validation failed: resource_name '{}' contains invalid characters", name);
             return Err(ResourceError::ParamInvalid { field: "resource_name" });

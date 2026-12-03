@@ -47,7 +47,7 @@ Column meanings:
 | `rest.rate_limit.enabled` | `false` | optional | Per-IP rate limiting. The rate-limit code is compiled in by default; setting this to `true` enables it. |
 | `rest.rate_limit.requests_per_sec` | `60` | optional | Token-bucket refill rate per client IP, `1..=1000000`. |
 | `rest.rate_limit.burst` | — | optional | Bucket capacity, `1..=1000000`; defaults to `requests_per_sec`. |
-| `rest.trusted_proxy.addrs` | `[]` | optional | Peer IPs treated as trusted reverse proxies; client IP is then taken from `Forwarded`/`X-Forwarded-For`. |
+| `rest.trusted_proxy.addrs` | `[]` | optional | Peer IPs treated as trusted reverse proxies; client IP is then taken from `Forwarded`/`X-Forwarded-For`. Each entry must be an IP or `ip:port` (e.g. `127.0.0.1`, `::1`, `10.0.0.1:8080`); empty or unparsable entries fail startup. Empty list = trust no proxy (client IP is always the direct peer; forwarded headers are ignored, preventing spoofing). |
 
 ## 2. `logging`
 
@@ -60,7 +60,7 @@ Column meanings:
 | `logging.rotation.max_file_size_bytes` | `10485760` | optional | Size at which a file rolls, `1024..=104857600` (100 MiB). |
 | `logging.rotation.max_files` | `6` | optional | Number of retained files, `1..=100`. |
 | `logging.rotation.compression` | `none` | optional | `none` or `gzip`. |
-| `logging.rotation.file_mode` | `440` | optional | Permission of rotated files (octal). |
+| `logging.rotation.file_mode` | `440` | optional | Permission of rotated files (octal); applied to every archive the rotation produces, plain and gzip alike. |
 | `logging.file_mode` | `640` | optional | Permission of the active file (octal). |
 
 ## 3. `storage` — database
@@ -145,7 +145,7 @@ Each backend selects its type with `type`: `vault`, `hsm`, or `ca`.
 |---|---|---|---|
 | `url` | — | required | Vault base URL, must start with `http://` or `https://`, ≤ 2048 chars. |
 | `token` | — | required | Vault access token (sensitive, redacted in logs). |
-| `mount_path` | — | required | Secrets-engine mount path, non-empty and ≤ 128 chars. |
+| `mount_path` | — | required | Secrets-engine mount path, non-empty and ≤ 128 chars, must not contain `.` or `..` segments (startup fail-fast). |
 | `kv_version` | `v2` | optional | `v1` or `v2`. |
 | `verify_ssl` | `true` | optional | Verify the server TLS certificate against the **system trust store**. No per-backend `ca_file` option: for a private-CA OpenBao, import the CA into the system trust store (`verify_ssl: false` disables verification — test environments only). |
 | `timeout` | `30` | optional | Request timeout in seconds, `1..=3600`. |
@@ -163,7 +163,7 @@ Each backend selects its type with `type`: `vault`, `hsm`, or `ca`.
 | `credentials.pin_env` | — | required | Name of the env var holding the PIN, non-empty. |
 | `allowed_resource_types` | — | required | Resource-type whitelist, non-empty. |
 | `max_key_bytes` | `1048576` | optional | Max key-material size in bytes, must be > 0. |
-| `timeout` | `30` | optional | Per-call timeout in seconds, `1..=3600`. |
+| `timeout` | `30` | optional | Deadline in seconds, `1..=3600`, covering the session-slot wait plus one PKCS#11 operation. FFI runs on the blocking pool, never on an async worker; a call exceeding the deadline fails the request with a backend error instead of stalling a worker. |
 
 ### 8.3 CA / CMPv2 (`type: ca`)
 

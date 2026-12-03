@@ -106,6 +106,7 @@ class RbsServer:
         gta_base_url: str = "http://127.0.0.1:9",
         openbao_base_url: str | None = None,
         openbao_token: str = "",
+        vault_mount_path: str = "secret",
         rate_limit_enabled: bool = False,
         requests_per_sec: int = 60,
         burst: int | None = None,
@@ -193,7 +194,7 @@ class RbsServer:
                         "type": "vault",
                         "url": openbao_base_url,
                         "token": openbao_token,
-                        "mount_path": "secret",
+                        "mount_path": vault_mount_path,
                         "kv_version": "v2",
                         "verify_ssl": False,
                         "timeout": 5,
@@ -306,6 +307,31 @@ class RbsServer:
         raise TimeoutError(
             f"server did not return 200 from /rbs/version within {max_wait}s{detail}\n{diag}"
         )
+
+    def wait_for_exit(self, max_wait: int = 15) -> tuple[int, str]:
+        """Wait for a fail-fast startup exit; return (exit code, captured stdout/stderr).
+
+        Complements `wait_for_version`: that one waits for readiness, this one
+        waits for the process to terminate (e.g. invalid configuration panics
+        at startup). Assertions on the returned values belong to the caller.
+        """
+        if self._proc is None:
+            raise RuntimeError("server process was not started")
+        deadline = time.monotonic() + max_wait
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                break
+            time.sleep(0.5)
+        else:
+            raise TimeoutError(
+                f"server process did not exit within {max_wait}s ({self._failure_diagnostics()})"
+            )
+        exit_code = self._proc.returncode
+        self._close_process_log()
+        log = ""
+        if self._process_log_path is not None and self._process_log_path.is_file():
+            log = self._process_log_path.read_text(encoding="utf-8", errors="replace")
+        return exit_code, log
 
     @staticmethod
     def generate_self_signed_cert(cert_path: Path, key_path: Path) -> None:

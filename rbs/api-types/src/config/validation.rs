@@ -17,8 +17,11 @@ use super::{
     AttestationBackendMode, AttestationConfig, AttestationCredentials, AttestationRestConfig,
     AuthConfig, BearerTokenVerificationConfig, CaConfig, Database, HealthConfig, HsmConfig,
     LogRotationConfig, LoggingConfig, PerIpRateLimitConfig, PolicyLimitsConfig,
-    ResourceProviderConfig, ResourceProvidersConfig, RbsConfig, RestConfig, VaultConfig,
+    ResourceProviderConfig, ResourceProvidersConfig, RbsConfig, RestConfig, TrustedProxyConfig,
+    VaultConfig,
 };
+
+use std::net::{IpAddr, SocketAddr};
 
 /// Maximum allowed file mode (octal). Files cannot have permissions beyond 0o7777
 /// (owner/read/write/execute + group/read/write/execute + others/read/write/execute).
@@ -308,6 +311,29 @@ impl PerIpRateLimitConfig {
     }
 }
 
+impl TrustedProxyConfig {
+    /// Each entry must be a valid `IpAddr` or `SocketAddr`; invalid entries fail
+    /// fast at startup instead of silently never matching at runtime. An empty
+    /// list is valid: it trusts no proxy.
+    fn validate(&self) {
+        for (i, entry) in self.addrs.iter().enumerate() {
+            let trimmed = entry.trim();
+            if trimmed.is_empty() {
+                panic!(
+                    "rest.trusted_proxy.addrs[{}] is empty; remove the entry or set an IP / ip:port value (e.g. '127.0.0.1')",
+                    i
+                );
+            }
+            if trimmed.parse::<IpAddr>().is_err() && trimmed.parse::<SocketAddr>().is_err() {
+                panic!(
+                    "rest.trusted_proxy.addrs[{}] = '{}' is not a valid IP or ip:port address (e.g. '127.0.0.1', '::1', '10.0.0.1:8080')",
+                    i, trimmed
+                );
+            }
+        }
+    }
+}
+
 impl RestConfig {
     fn validate(&self) {
         // listen_addr: non-empty, length limit
@@ -389,6 +415,9 @@ impl RestConfig {
 
         // rate_limit validation
         self.rate_limit.validate();
+
+        // trusted_proxy validation (fail-fast on unparsable entries)
+        self.trusted_proxy.validate();
     }
 }
 
@@ -725,6 +754,13 @@ impl VaultConfig {
             panic!(
                 "resource.backends['{}'].mount_path length must be 1..{}, got {}",
                 name, RESOURCE_MOUNT_PATH_MAX_LEN, self.mount_path.len()
+            );
+        }
+        // Dot-segments in mount_path resolve to parent directories in the Vault URL; reject at startup, not per request.
+        if self.mount_path.split('/').any(|seg| seg == "." || seg == "..") {
+            panic!(
+                "resource.backends['{}'].mount_path must not contain '.' or '..' segments, got '{}'",
+                name, self.mount_path
             );
         }
         if !RESOURCE_KV_VERSIONS_VALID.contains(&self.kv_version.as_str()) {
@@ -1208,6 +1244,55 @@ mod tests {
         rl.enabled = true;
         rl.burst = Some(0);
         rl.validate();
+    }
+
+    #[test]
+    fn trusted_proxy_default_empty_list_valid() {
+        // Empty list = trust no proxy (the safe default) — must not panic.
+        TrustedProxyConfig::default().validate();
+    }
+
+    #[test]
+    fn trusted_proxy_valid_ipv4_ipv6_and_socket_entries_pass() {
+        let mut t = TrustedProxyConfig::default();
+        t.addrs = vec![
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+            "10.0.0.5:8080".to_string(),
+            "  192.0.2.1  ".to_string(), // surrounding whitespace is tolerated (trimmed)
+        ];
+        t.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "rest.trusted_proxy.addrs[1] = 'not-an-ip' is not a valid IP")]
+    fn trusted_proxy_unparsable_entry_panics() {
+        let mut t = TrustedProxyConfig::default();
+        t.addrs = vec!["127.0.0.1".to_string(), "not-an-ip".to_string()];
+        t.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "is empty")]
+    fn trusted_proxy_whitespace_only_entry_panics() {
+        let mut t = TrustedProxyConfig::default();
+        t.addrs = vec!["   ".to_string()];
+        t.validate();
+    }
+
+    #[test]
+    #[should_panic(expected = "rest.trusted_proxy.addrs[0]")]
+    fn rest_config_invalid_trusted_proxy_entry_panics() {
+        let mut r = RestConfig::default();
+        r.trusted_proxy.addrs = vec!["10.0.0.256".to_string()]; // invalid octet
+        r.validate();
+    }
+
+    #[test]
+    fn rest_config_valid_trusted_proxy_entries_pass() {
+        let mut r = RestConfig::default();
+        r.trusted_proxy.addrs = vec!["127.0.0.1".to_string(), "[::1]:8080".to_string()];
+        r.validate();
     }
 
     #[test]
