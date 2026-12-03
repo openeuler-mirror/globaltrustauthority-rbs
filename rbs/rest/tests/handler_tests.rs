@@ -25,7 +25,7 @@ struct MockAuthAlwaysOk;
 
 #[async_trait]
 impl Auth for MockAuthAlwaysOk {
-    async fn authenticate(&self, _token: &str, token_type: TokenType) -> Result<AuthContext, AuthError> {
+    async fn authenticate(&self, _token: &str, token_type: TokenType, _client_ip: Option<&str>) -> Result<AuthContext, AuthError> {
         match token_type {
             TokenType::Bearer => Ok(AuthContext::Bearer(BearerContext {
                 iss: "test-issuer".to_string(),
@@ -47,7 +47,7 @@ struct MockAuthAlwaysFail;
 
 #[async_trait]
 impl Auth for MockAuthAlwaysFail {
-    async fn authenticate(&self, _token: &str, _token_type: TokenType) -> Result<AuthContext, AuthError> {
+    async fn authenticate(&self, _token: &str, _token_type: TokenType, _client_ip: Option<&str>) -> Result<AuthContext, AuthError> {
         Err(AuthError::TokenInvalid { reason: "mock auth failure".to_string() })
     }
 }

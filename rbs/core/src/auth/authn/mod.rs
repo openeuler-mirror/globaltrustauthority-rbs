@@ -24,7 +24,7 @@ use async_trait::async_trait;
 
 pub use authenticator::{Auth, Authenticator};
 pub use bearer_token::BearerTokenVerifier;
-pub use lockout::LockoutTracker;
+pub use lockout::{LockoutTracker, LOCKOUT_EXEMPT_ROLE};
 pub use token::AttestTokenVerifier;
 
 /// Authentication data loaded from the authoritative user store.
@@ -56,9 +56,11 @@ pub trait TokenVerifier: Send + Sync {
     ///
     /// # Arguments
     /// * `token` - The raw token string (without Bearer/Attest prefix)
+    /// * `client_ip` - Source IP for failure lockout keying (`None` if
+    ///   unattributable); verifiers that do not count failures ignore it.
     ///
     /// # Returns
     /// * `Ok(Context)` on successful verification
     /// * `Err(AuthError)` on verification failure
-    async fn verify(&self, token: &str) -> Result<Self::Context, AuthError>;
+    async fn verify(&self, token: &str, client_ip: Option<&str>) -> Result<Self::Context, AuthError>;
 }

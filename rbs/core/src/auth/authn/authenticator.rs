@@ -32,11 +32,18 @@ pub trait Auth: Send + Sync {
     /// # Arguments
     /// * `token` - The token string (without Bearer/Attest prefix)
     /// * `token_type` - The token type determined by Authorization Header prefix
+    /// * `client_ip` - Source IP for Bearer failure-lockout keying (`None` if
+    ///   unattributable); Attest verification ignores it.
     ///
     /// # Returns
     /// * `Ok(AuthContext)` on successful authentication
     /// * `Err(AuthError)` on authentication failure
-    async fn authenticate(&self, token: &str, token_type: TokenType) -> Result<AuthContext, AuthError>;
+    async fn authenticate(
+        &self,
+        token: &str,
+        token_type: TokenType,
+        client_ip: Option<&str>,
+    ) -> Result<AuthContext, AuthError>;
 }
 
 /// Authenticator implementation.
@@ -59,8 +66,9 @@ impl Authenticator {
     /// Create a new Authenticator.
     ///
     /// `auth_provider` resolves per-user BearerToken authentication data from storage.
-    /// `lockout_tracker` tracks consecutive authentication failures per user
-    /// and enforces account lockout when the threshold is reached.
+    /// `lockout_tracker` tracks consecutive authentication failures per
+    /// `(sub, client_ip)` bucket and enforces lockout when the threshold
+    /// is reached.
     /// AttestToken uses `config.attest_token` for its public key.
     pub fn new(
         config: AuthConfig,
@@ -76,16 +84,22 @@ impl Authenticator {
 
 #[async_trait]
 impl Auth for Authenticator {
-    async fn authenticate(&self, token: &str, token_type: TokenType) -> Result<AuthContext, AuthError> {
+    async fn authenticate(
+        &self,
+        token: &str,
+        token_type: TokenType,
+        client_ip: Option<&str>,
+    ) -> Result<AuthContext, AuthError> {
         log::debug!("Authenticating token type: {:?}", token_type);
         match token_type {
             TokenType::Bearer => {
-                let ctx = self.bearer_verifier.verify(token).await?;
+                let ctx = self.bearer_verifier.verify(token, client_ip).await?;
                 log::info!("Bearer token authenticated for user: {}", ctx.sub);
                 Ok(AuthContext::Bearer(ctx))
             },
             TokenType::Attest => {
-                let ctx = self.attest_verifier.verify(token).await?;
+                // Attest failures are not lockout-counted; the IP is unused.
+                let ctx = self.attest_verifier.verify(token, None).await?;
                 log::info!("Attest token authenticated successfully");
                 Ok(AuthContext::Attest(ctx))
             },
@@ -156,14 +170,21 @@ mod tests {
     #[tokio::test]
     async fn test_authenticator_bearer_malformed_token() {
         let auth = create_test_authenticator();
-        let result = auth.authenticate("invalid.token", TokenType::Bearer).await;
+        let result = auth.authenticate("invalid.token", TokenType::Bearer, Some("127.0.0.1")).await;
+        assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_authenticator_bearer_malformed_token_without_ip() {
+        let auth = create_test_authenticator();
+        let result = auth.authenticate("invalid.token", TokenType::Bearer, None).await;
         assert!(result.is_err());
     }
 
     #[tokio::test]
     async fn test_authenticator_attest_malformed_token() {
         let auth = create_test_authenticator();
-        let result = auth.authenticate("invalid.token", TokenType::Attest).await;
+        let result = auth.authenticate("invalid.token", TokenType::Attest, Some("127.0.0.1")).await;
         assert!(result.is_err());
     }
 
@@ -172,7 +193,7 @@ mod tests {
         let auth = create_test_authenticator();
         // Token with issuer "Evil Corp" instead of "Global Trust Authority"
         let token = "eyJhbGciOiJQUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJFdmlsIENvcnAiLCJhdWQiOiJyYnMiLCJleHAiOjk5OTk5OTk5OTl9.jA8kPO-k0fCzBnGbHK-sNn1xEDn2p3U1XqQOZJmVhVPrDyKfBbZZ8wcNPMiAMeFBGk5VhmJrJcNCLFVOhE8z7p0nL2tX9Yq5vF7PZlW2uJm8Qx9cZP5YjBgK0mL5sHN6MRrJPwJx9F0yY3MJbqzE2VqW-tT0H3TbfO-eQq_OV-TTqbK1JP-kAa9xE1HXF_LTHLwM2yTR_n0V1J5q-p_E1oJ0p0iJXE4_n1JFXp1CF8WGLCZdpSQOxJ-Lm-6R7EwHKKKs0x2e5HW7VHBFMvIJ9aMkx-UaRGpAqXNCVYYrW9qTPWGFBdRq6x4XvVr9qEu9bMPL-4zDQIOU2YDYxVR5g";
-        let result = auth.authenticate(token, TokenType::Attest).await;
+        let result = auth.authenticate(token, TokenType::Attest, None).await;
         assert!(result.is_err());
     }
 

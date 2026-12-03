@@ -15,6 +15,9 @@
 #[cfg(feature = "per-ip-rate-limit")]
 pub mod rate_limit;
 
+/// Trusted-proxy-aware client-IP resolution (always compiled).
+pub(crate) mod client_ip;
+
 pub mod health;
 
 pub mod http;

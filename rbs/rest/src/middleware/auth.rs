@@ -21,6 +21,8 @@ use actix_web::{
 use rbs_api_types::ErrorBody;
 use rbs_core::auth::{Auth, AuthContext, TokenType};
 
+use crate::server::client_ip::request_client_ip;
+
 /// Paths that do NOT require authentication (exact match)
 const PUBLIC_PATHS: &[&str] = &["/rbs/v0/challenge", "/rbs/v0/attest", "/rbs/version"];
 
@@ -179,7 +181,12 @@ pub async fn auth_middleware(
         }
     };
 
-    match auth.authenticate(token, token_type).await {
+    // Resolve the client IP before `req` is consumed; used to key Bearer
+    // failure lockout per (sub, client_ip). Trusted-proxy aware: untrusted
+    // peers cannot spoof their IP via Forwarded/X-Forwarded-For.
+    let client_ip = request_client_ip(req.request());
+
+    match auth.authenticate(token, token_type, client_ip.as_deref()).await {
         Ok(auth_ctx) => {
             req.extensions_mut().insert(OptAuthContext(Some(auth_ctx)));
         }
@@ -217,7 +224,12 @@ mod tests {
 
     #[async_trait]
     impl Auth for AlwaysLockedAuth {
-        async fn authenticate(&self, _token: &str, _token_type: TokenType) -> Result<AuthContext, AuthError> {
+        async fn authenticate(
+            &self,
+            _token: &str,
+            _token_type: TokenType,
+            _client_ip: Option<&str>,
+        ) -> Result<AuthContext, AuthError> {
             Err(AuthError::AccountLocked)
         }
     }
@@ -228,8 +240,33 @@ mod tests {
 
     #[async_trait]
     impl Auth for AlwaysInvalidAuth {
-        async fn authenticate(&self, _token: &str, _token_type: TokenType) -> Result<AuthContext, AuthError> {
+        async fn authenticate(
+            &self,
+            _token: &str,
+            _token_type: TokenType,
+            _client_ip: Option<&str>,
+        ) -> Result<AuthContext, AuthError> {
             Err(AuthError::TokenInvalid { reason: "bad token".to_string() })
+        }
+    }
+
+    /// Mock Auth that captures the `client_ip` value it is called with.
+    #[derive(Debug)]
+    struct CapturingAuth(std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>);
+
+    #[async_trait]
+    impl Auth for CapturingAuth {
+        async fn authenticate(
+            &self,
+            _token: &str,
+            _token_type: TokenType,
+            client_ip: Option<&str>,
+        ) -> Result<AuthContext, AuthError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push(client_ip.map(std::string::ToString::to_string));
+            Err(AuthError::TokenInvalid { reason: "capture".to_string() })
         }
     }
 
@@ -284,6 +321,36 @@ mod tests {
             v.get("error").and_then(|x| x.as_str()),
             Some("Authentication failed"),
             "TokenInvalid should produce 'Authentication failed' in response"
+        );
+    }
+
+    /// The middleware resolves the request's client IP (trusted-proxy aware)
+    /// and passes it to the authenticator for Bearer lockout keying.
+    #[actix_web::test]
+    async fn middleware_passes_client_ip_to_authenticator() {
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let auth: Arc<dyn Auth> = Arc::new(CapturingAuth(std::sync::Arc::clone(&captured)));
+        let app = test::init_service(
+            App::new()
+                .app_data(web::Data::new(auth))
+                .wrap(actix_web::middleware::from_fn(auth_middleware))
+                .route("/rbs/v0/users", web::get().to(|| async { HttpResponse::Ok().body("ok") })),
+        )
+        .await;
+
+        let req = test::TestRequest::get()
+            .uri("/rbs/v0/users")
+            .insert_header(("Authorization", "Bearer some-token"))
+            .peer_addr("198.51.100.7:41234".parse().unwrap())
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::UNAUTHORIZED);
+
+        let got = captured.lock().unwrap();
+        assert_eq!(
+            got.last().cloned().flatten(),
+            Some("198.51.100.7".to_string()),
+            "authenticate() must receive the request's client IP"
         );
     }
 }

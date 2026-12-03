@@ -15,10 +15,10 @@
 //! BearerToken uses per-user public keys resolved from storage
 //! via [`UserAuthProvider`] using the `sub` claim.
 //!
-//! Account lockout is enforced via [`LockoutTracker`]: if a user
-//! accumulates `MAX_FAILED_ATTEMPTS` consecutive failures, the account
-//! is locked for `LOCK_DURATION`. A successful authentication resets
-//! the failure counter.
+//! Account lockout is enforced via [`LockoutTracker`] per `(sub, client_ip)`
+//! bucket (see that module for the security rationale); privileged accounts
+//! (`LOCKOUT_EXEMPT_ROLE`) are exempt. A successful authentication resets the
+//! failure counter.
 
 use std::sync::Arc;
 
@@ -33,7 +33,7 @@ use rbs_api_types::config::BearerTokenVerificationConfig;
 use serde_json::Value;
 
 use crate::auth::authn::sm2;
-use crate::auth::authn::{LockoutTracker, TokenVerifier, UserAuthProvider};
+use crate::auth::authn::{LockoutTracker, LOCKOUT_EXEMPT_ROLE, TokenVerifier, UserAuthProvider};
 use crate::auth::authn::common::{
     create_decoding_key, decode_token_header, is_es512, is_sm2, to_jsonwebtoken_alg,
     validate_algorithm, validate_jwt_claims, validate_josekit_exp, validate_josekit_audience, validate_rsa_key_size,
@@ -70,9 +70,12 @@ impl BearerTokenVerifier {
 impl TokenVerifier for BearerTokenVerifier {
     type Context = BearerContext;
 
-    async fn verify(&self, token: &str) -> Result<BearerContext, AuthError> {
+    async fn verify(&self, token: &str, client_ip: Option<&str>) -> Result<BearerContext, AuthError> {
         // Periodically clean up expired lockout entries to prevent unbounded memory growth.
         self.lockout_tracker.cleanup_expired();
+
+        // Unattributable requests (built-in mode, tests) share the empty-IP bucket.
+        let client_ip = client_ip.unwrap_or("");
 
         // Step 1 — Parse header to get algorithm.
         let header = decode_token_header(token)?;
@@ -81,19 +84,26 @@ impl TokenVerifier for BearerTokenVerifier {
         // Step 2 — Extract sub from unverified payload for key lookup.
         let sub = extract_sub_from_payload(token)?;
 
-        // Step 3 — Check if the account is currently locked out.
-        if self.lockout_tracker.is_locked(&sub) {
-            warn!("BearerToken authentication rejected: account locked for sub '{}'", sub);
-            return Err(AuthError::AccountLocked);
-        }
-
-        // Step 4 — Look up the per-user public key and authoritative role.
+        // Step 3 — Look up the per-user public key and authoritative role.
         // If the user does not exist, we do NOT record a failure for lockout
         // tracking — only real (existing) users accumulate failure counts.
         let user_auth = self.auth_provider.get_user_auth(&sub).await.map_err(|e| {
             warn!("BearerToken user authentication lookup failed for sub '{}': {}", sub, e);
             AuthError::TokenInvalid { reason: "invalid token".to_string() }
         })?;
+
+        // Step 4 — Privileged accounts are exempt: the sole admin must never be remotely lockable.
+        let exempt = user_auth.role == LOCKOUT_EXEMPT_ROLE;
+
+        // Step 5 — (sub, client_ip) bucket: forged-sub failures from other
+        // IPs cannot accumulate into (or lock) the real user's bucket.
+        if !exempt && self.lockout_tracker.is_locked(&sub, client_ip) {
+            warn!(
+                "BearerToken authentication rejected: account locked for sub '{}' from IP '{}'",
+                sub, client_ip
+            );
+            return Err(AuthError::AccountLocked);
+        }
 
         // RSA-PSS public keys use OpenSSL to preserve key restrictions; ordinary RSA uses jsonwebtoken.
         let rsa_pss_key = matches!(header.alg.as_str(), "PS256" | "PS384" | "PS512")
@@ -111,15 +121,18 @@ impl TokenVerifier for BearerTokenVerifier {
             self.verify_jsonwebtoken(token, &sub, &header.alg, &user_auth.public_key, &user_auth.role).await
         };
 
-        // Step 6 — Record success or failure for lockout tracking.
-        // Only record for real users (those whose key lookup succeeded in Step 4).
+        // Step 6 — Record success or failure for the bucket; exempt accounts are never counted.
         match result {
             Ok(ctx) => {
-                self.lockout_tracker.record_success(&sub);
+                if !exempt {
+                    self.lockout_tracker.record_success(&sub, client_ip);
+                }
                 Ok(ctx)
             },
             Err(e) => {
-                self.lockout_tracker.record_failure(&sub);
+                if !exempt {
+                    self.lockout_tracker.record_failure(&sub, client_ip);
+                }
                 Err(e)
             },
         }
@@ -435,6 +448,20 @@ mod tests {
         }
     }
 
+    /// Stub provider with a configurable role (for lockout exemption tests).
+    #[derive(Debug)]
+    struct RoleStubKeyProvider {
+        pem: String,
+        role: String,
+    }
+
+    #[async_trait]
+    impl UserAuthProvider for RoleStubKeyProvider {
+        async fn get_user_auth(&self, _sub: &str) -> Result<crate::auth::UserAuthInfo, AuthError> {
+            Ok(crate::auth::UserAuthInfo { public_key: self.pem.clone(), role: self.role.clone() })
+        }
+    }
+
     fn create_verifier() -> BearerTokenVerifier {
         let pem = generate_test_public_key_pem();
         let config = BearerTokenVerificationConfig {
@@ -449,7 +476,7 @@ mod tests {
     #[tokio::test]
     async fn test_bearer_token_malformed_format() {
         let verifier = create_verifier();
-        let result = verifier.verify(MALFORMED_TOKEN).await;
+        let result = verifier.verify(MALFORMED_TOKEN, None).await;
         assert!(result.is_err());
     }
 
@@ -499,7 +526,7 @@ mod tests {
 
         // Malformed tokens still trigger failure recording because the sub
         // extraction fails before the lockout check.
-        let result = verifier.verify(MALFORMED_TOKEN).await;
+        let result = verifier.verify(MALFORMED_TOKEN, None).await;
         assert!(result.is_err());
 
         // Simulate 5 failures by calling record_failure directly (since
@@ -507,18 +534,18 @@ mod tests {
         // the failure happens at Step 1/2 before the lockout check).
         // Use a sub that exists in the StubKeyProvider (it returns a key for any sub).
         for _ in 0..5 {
-            tracker.record_failure("user123");
+            tracker.record_failure("user123", "");
         }
-        assert!(tracker.is_locked("user123"));
+        assert!(tracker.is_locked("user123", ""));
 
         // Now verify should return AccountLocked for this user.
         // Create a token with sub "user123" that would otherwise fail signature
         // verification, but the lockout check should kick in first.
         let token_with_sub = "eyJhbGciOiJQUzI1NiJ9.eyJzdWIiOiJ1c2VyMTIzIiwiaXNzIjoidGVzdCJ9.signature";
-        let result = verifier.verify(token_with_sub).await;
+        let result = verifier.verify(token_with_sub, None).await;
         assert!(result.is_err());
-        // The lockout check happens before key lookup and signature verification,
-        // so we should get AccountLocked.
+        // The lockout check happens after key lookup (role needed for the
+        // exemption) but before signature verification, so we get AccountLocked.
         match result.unwrap_err() {
             AuthError::AccountLocked => {},
             other => panic!("Expected AccountLocked, got: {:?}", other),
@@ -528,12 +555,12 @@ mod tests {
     #[tokio::test]
     async fn test_bearer_token_success_clears_lockout() {
         let tracker = Arc::new(LockoutTracker::new());
-        tracker.record_failure("user123");
-        tracker.record_failure("user123");
+        tracker.record_failure("user123", "");
+        tracker.record_failure("user123", "");
 
         // Simulate a success clearing the counter.
-        tracker.record_success("user123");
-        assert!(!tracker.is_locked("user123"));
+        tracker.record_success("user123", "");
+        assert!(!tracker.is_locked("user123", ""));
     }
 
     /// A key provider that returns errors for certain subs (simulating non-existent users)
@@ -575,14 +602,14 @@ mod tests {
 
         // Call verify 5 times with the non-existent sub.
         for _ in 0..5 {
-            let result = verifier.verify(token).await;
+            let result = verifier.verify(token, None).await;
             assert!(result.is_err());
         }
 
         // The ghost_user should NOT have any entry in the tracker —
         // failure counting skipped because auth_provider.get_user_auth() failed.
-        assert!(!tracker.is_locked("ghost_user"));
-        assert!(!tracker.has_entry("ghost_user"), "non-existent sub should not have a lockout entry");
+        assert!(!tracker.is_locked("ghost_user", ""));
+        assert!(!tracker.has_entry("ghost_user", ""), "non-existent sub should not have a lockout entry");
     }
 
     /// Verify that an existing user's failure IS counted when key lookup succeeds
@@ -603,13 +630,68 @@ mod tests {
         let token = "eyJhbGciOiJQUzI1NiJ9.eyJzdWIiOiJyZWFsX3VzZXIiLCJpc3MiOiJ0ZXN0In0.signature";
 
         for _ in 0..5 {
-            let result = verifier.verify(token).await;
+            let result = verifier.verify(token, None).await;
             assert!(result.is_err());
         }
 
         // The real_user should now be locked out.
-        assert!(tracker.is_locked("real_user"));
-        assert_eq!(tracker.get_failed_count("real_user"), 5);
+        assert!(tracker.is_locked("real_user", ""));
+        assert_eq!(tracker.get_failed_count("real_user", ""), 5);
+    }
+
+    /// Security: an attacker forging the victim's `sub` from a different IP
+    /// cannot lock the victim out — failures only accumulate per
+    /// `(sub, client_ip)` bucket.
+    #[tokio::test]
+    async fn test_forged_sub_from_other_ip_does_not_lock_victim() {
+        let tracker = Arc::new(LockoutTracker::new());
+        let pem = generate_test_public_key_pem();
+        let config = BearerTokenVerificationConfig {
+            issuer: "https://auth.example.com".to_string(),
+            audience: "globaltrustauthority-rbs".to_string(),
+        };
+        let key_provider = Arc::new(StubKeyProvider(pem));
+        let verifier = BearerTokenVerifier::new(config, key_provider, Arc::clone(&tracker));
+
+        // Attacker (10.9.9.9) sends 5 bad-signature tokens with the victim's sub.
+        let token = "eyJhbGciOiJQUzI1NiJ9.eyJzdWIiOiJ2aWN0aW0iLCJpc3MiOiJ0ZXN0In0.signature";
+        for _ in 0..5 {
+            let result = verifier.verify(token, Some("10.9.9.9")).await;
+            assert!(result.is_err());
+        }
+        assert!(tracker.is_locked("victim", "10.9.9.9"));
+
+        // The same token from the victim's IP fails on signature, not lockout.
+        let result = verifier.verify(token, Some("10.0.0.1")).await;
+        assert!(matches!(result.unwrap_err(), AuthError::TokenInvalid { .. }));
+        // The victim's bucket holds only its own single failure, not the attacker's 5.
+        assert_eq!(tracker.get_failed_count("victim", "10.0.0.1"), 1);
+        assert!(!tracker.is_locked("victim", "10.0.0.1"));
+    }
+
+    /// Privileged accounts (role `admin`) are exempt from lockout counting and
+    /// locking: the sole admin must never be remotely lockable.
+    #[tokio::test]
+    async fn test_admin_role_exempt_from_lockout() {
+        let tracker = Arc::new(LockoutTracker::new());
+        let pem = generate_test_public_key_pem();
+        let config = BearerTokenVerificationConfig {
+            issuer: "https://auth.example.com".to_string(),
+            audience: "globaltrustauthority-rbs".to_string(),
+        };
+        let key_provider = Arc::new(RoleStubKeyProvider { pem, role: "admin".to_string() });
+        let verifier = BearerTokenVerifier::new(config, key_provider, Arc::clone(&tracker));
+
+        // 5 bad-signature attempts from one IP would lock a normal user.
+        let token = "eyJhbGciOiJQUzI1NiJ9.eyJzdWIiOiJhZG1pbiIsImlzcyI6InRlc3QifQ.signature";
+        for _ in 0..5 {
+            let result = verifier.verify(token, Some("10.0.0.1")).await;
+            assert!(matches!(result.unwrap_err(), AuthError::TokenInvalid { .. }));
+        }
+
+        // No failure was counted and no lockout applies.
+        assert!(!tracker.has_entry("admin", "10.0.0.1"));
+        assert!(!tracker.is_locked("admin", "10.0.0.1"));
     }
 
     /// End-to-end test: verify() succeeds on a valid JWT, and record_success
@@ -637,9 +719,9 @@ mod tests {
         let verifier = BearerTokenVerifier::new(config.clone(), key_provider, Arc::clone(&tracker));
 
         // Pre-populate 2 failures for the sub we'll verify as "testuser".
-        tracker.record_failure("testuser");
-        tracker.record_failure("testuser");
-        assert_eq!(tracker.get_failed_count("testuser"), 2);
+        tracker.record_failure("testuser", "");
+        tracker.record_failure("testuser", "");
+        assert_eq!(tracker.get_failed_count("testuser", ""), 2);
 
         // Sign a valid PS256 JWT.
         let encoding_key = jsonwebtoken::EncodingKey::from_rsa_pem(priv_pem.as_bytes()).unwrap();
@@ -655,13 +737,13 @@ mod tests {
         let token = jsonwebtoken::encode(&header, &claims, &encoding_key).unwrap();
 
         // verify() should succeed.
-        let result = verifier.verify(&token).await;
+        let result = verifier.verify(&token, None).await;
         assert!(result.is_ok(), "valid JWT should verify successfully");
 
         // After successful verification, record_success should have cleared
         // the tracker entry for "testuser".
-        assert!(!tracker.has_entry("testuser"), "successful verify() should clear lockout counter via record_success");
-        assert!(!tracker.is_locked("testuser"));
+        assert!(!tracker.has_entry("testuser", ""), "successful verify() should clear lockout counter via record_success");
+        assert!(!tracker.is_locked("testuser", ""));
     }
 
     async fn assert_rsa_pss_bearer_token(alg: RsassaPssJwsAlgorithm) {
@@ -692,7 +774,7 @@ mod tests {
             Arc::new(LockoutTracker::new()),
         );
 
-        let context = verifier.verify(&token).await.expect("RBS should verify a josekit RSA-PSS JWT");
+        let context = verifier.verify(&token, None).await.expect("RBS should verify a josekit RSA-PSS JWT");
         assert_eq!(context.sub, "pss-user");
         assert_eq!(context.role, "user");
     }
@@ -740,17 +822,17 @@ mod tests {
             ("PS512", openssl::hash::MessageDigest::sha512()),
         ] {
             let token = sign_openssl_pss_test_token(&key, alg, digest, false);
-            let result = verifier.verify(&token).await.unwrap();
+            let result = verifier.verify(&token, None).await.unwrap();
             assert_eq!(result.role, "user");
             let expired = sign_openssl_pss_test_token(&key, alg, digest, true);
-            assert!(matches!(verifier.verify(&expired).await, Err(AuthError::TokenExpired)));
+            assert!(matches!(verifier.verify(&expired, None).await, Err(AuthError::TokenExpired)));
         }
         let token = sign_openssl_pss_test_token(&key, "PS256", openssl::hash::MessageDigest::sha256(), false);
         let (input, sig) = token.rsplit_once('.').unwrap();
         let codec = &base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let mut sig = codec.decode(sig).unwrap();
         sig[0] ^= 1;
-        assert!(verifier.verify(&format!("{}.{}", input, codec.encode(sig))).await.is_err());
+        assert!(verifier.verify(&format!("{}.{}", input, codec.encode(sig)), None).await.is_err());
     }
 
     #[tokio::test]
@@ -766,7 +848,7 @@ mod tests {
             Arc::new(StubKeyProvider(String::from_utf8(pair.to_pem_public_key()).unwrap())),
             Arc::new(LockoutTracker::new()),
         );
-        assert!(verifier.verify(&token).await.is_err());
+        assert!(verifier.verify(&token, None).await.is_err());
     }
 
     /// Generate an EC P-521 key pair for ES512 tests.
@@ -821,7 +903,7 @@ mod tests {
         let exp = SystemTime::now() - Duration::from_secs(3600);
         let token = sign_es512_token(&priv_pem, Some(exp));
 
-        let result = verifier.verify(&token).await;
+        let result = verifier.verify(&token, None).await;
         assert!(result.is_err(), "expired ES512 token must be rejected");
         match result.unwrap_err() {
             AuthError::TokenExpired => {},
@@ -839,7 +921,7 @@ mod tests {
 
         let token = sign_es512_token(&priv_pem, None);
 
-        let result = verifier.verify(&token).await;
+        let result = verifier.verify(&token, None).await;
         assert!(result.is_err(), "ES512 token without exp must be rejected");
         match result.unwrap_err() {
             AuthError::TokenInvalid { reason } => {
@@ -860,7 +942,7 @@ mod tests {
         let exp = SystemTime::now() + Duration::from_secs(3600);
         let token = sign_es512_token(&priv_pem, Some(exp));
 
-        let result = verifier.verify(&token).await;
+        let result = verifier.verify(&token, None).await;
         assert!(result.is_ok(), "valid ES512 token should verify: {:?}", result.err());
         let ctx = result.unwrap();
         assert_eq!(ctx.sub, "es512-user");
@@ -954,7 +1036,7 @@ mod tests {
             "sm2-user",
         );
 
-        let result = verifier.verify(&token).await;
+        let result = verifier.verify(&token, None).await;
         assert!(result.is_ok(), "valid SM2 token should verify: {:?}", result.err());
         let ctx = result.unwrap();
         assert_eq!(ctx.sub, "sm2-user");
@@ -979,7 +1061,7 @@ mod tests {
             "sm2-user",
         );
 
-        let result = verifier.verify(&token).await;
+        let result = verifier.verify(&token, None).await;
         assert!(result.is_err(), "expired SM2 token must be rejected");
         match result.unwrap_err() {
             AuthError::TokenExpired => {}
@@ -1012,13 +1094,13 @@ mod tests {
         );
         let _ = &other_pub;
 
-        let result = verifier.verify(&token).await;
+        let result = verifier.verify(&token, None).await;
         assert!(result.is_err(), "SM2 token with wrong signature must be rejected");
         match result.unwrap_err() {
             AuthError::TokenInvalid { .. } => {}
             other => panic!("expected TokenInvalid, got: {:?}", other),
         }
-        assert!(tracker.has_entry("sm2-user"));
+        assert!(tracker.has_entry("sm2-user", ""));
     }
 
     /// An SM2 token whose header alg is "SM2" but with a tampered payload must fail
@@ -1044,7 +1126,7 @@ mod tests {
         parts[1] = std::str::from_utf8(&payload_bytes).unwrap();
         let tampered = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
 
-        let result = verifier.verify(&tampered).await;
+        let result = verifier.verify(&tampered, None).await;
         assert!(result.is_err(), "tampered SM2 token must be rejected");
         match result.unwrap_err() {
             AuthError::TokenInvalid { .. } => {}
@@ -1072,7 +1154,7 @@ mod tests {
                 wrong_id,
             );
 
-            let result = verifier.verify(&token).await;
+            let result = verifier.verify(&token, None).await;
             assert!(result.is_err(), "SM2 token with user ID {wrong_id:?} must be rejected");
             match result.unwrap_err() {
                 AuthError::TokenInvalid { .. } => {}
@@ -1157,7 +1239,7 @@ mod tests {
                 Arc::new(StubKeyProvider(String::from_utf8(key.public_key_to_pem().unwrap()).unwrap())),
                 Arc::new(LockoutTracker::new()),
             );
-            let outcome = tokio::spawn(async move { verifier.verify(&token).await }).await;
+            let outcome = tokio::spawn(async move { verifier.verify(&token, None).await }).await;
             let result = outcome.expect("malformed JWT must not panic");
             assert_eq!(result.is_ok(), case == "normal", "unexpected validation result for {case}");
         }
@@ -1194,20 +1276,20 @@ mod tests {
     async fn test_es512_with_rsa_key_is_rejected() {
         let verifier = create_verifier();
         let token = unsigned_token("ES512", active_claims());
-        assert!(matches!(verifier.verify(&token).await, Err(AuthError::TokenInvalid { .. })));
+        assert!(matches!(verifier.verify(&token, None).await, Err(AuthError::TokenInvalid { .. })));
     }
 
     #[tokio::test]
     async fn test_unsupported_jsonwebtoken_algorithm_is_rejected() {
         let verifier = create_verifier();
         let token = unsigned_token("HS256", active_claims());
-        assert!(matches!(verifier.verify(&token).await, Err(AuthError::TokenInvalid { .. })));
+        assert!(matches!(verifier.verify(&token, None).await, Err(AuthError::TokenInvalid { .. })));
     }
 
     #[tokio::test]
     async fn test_sm2_token_with_wrong_part_count_is_rejected() {
         let verifier = create_verifier();
-        assert!(matches!(verifier.verify("a.b").await, Err(AuthError::TokenInvalid { .. })));
+        assert!(matches!(verifier.verify("a.b", None).await, Err(AuthError::TokenInvalid { .. })));
     }
 
     #[tokio::test]
@@ -1217,7 +1299,7 @@ mod tests {
         let header = enc.encode(serde_json::json!({"alg": "SM2", "typ": "JWT"}).to_string());
         let payload = enc.encode(active_claims().to_string());
         assert!(matches!(
-            verifier.verify(&format!("{header}.{payload}.!!!")).await,
+            verifier.verify(&format!("{header}.{payload}.!!!"), None).await,
             Err(AuthError::TokenInvalid { .. })
         ));
     }
@@ -1236,7 +1318,7 @@ mod tests {
             Arc::new(LockoutTracker::new()),
         );
         let token = unsigned_token("SM2", active_claims());
-        assert!(matches!(verifier.verify(&token).await, Err(AuthError::TokenInvalid { .. })));
+        assert!(matches!(verifier.verify(&token, None).await, Err(AuthError::TokenInvalid { .. })));
     }
 
 

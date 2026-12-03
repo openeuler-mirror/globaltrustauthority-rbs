@@ -230,7 +230,7 @@ struct FlowAuth {
 
 #[async_trait]
 impl Auth for FlowAuth {
-    async fn authenticate(&self, _token: &str, token_type: TokenType) -> Result<AuthContext, AuthError> {
+    async fn authenticate(&self, _token: &str, token_type: TokenType, _client_ip: Option<&str>) -> Result<AuthContext, AuthError> {
         match (&self.mode, token_type) {
             (AuthMode::Bearer { sub, role, claims }, TokenType::Bearer) => Ok(AuthContext::Bearer(BearerContext {
                 iss: "test-issuer".to_string(),

@@ -358,7 +358,8 @@ pub async fn retrieve_resource(
     };
 
     // Step 2: parse the attest token to extract claims (containing tee-pubkey etc.).
-    let attest_ctx = match auth.authenticate(&attest_resp.token, TokenType::Attest).await {
+    // No client IP: Attest verification is not lockout-counted.
+    let attest_ctx = match auth.authenticate(&attest_resp.token, TokenType::Attest, None).await {
         Ok(rbs_core::AuthContext::Attest(ctx)) => ctx,
         Ok(_) => return error_response("attest token resolved to unexpected auth context", 500),
         Err(e) => return error_response(e.to_string(), 500),
