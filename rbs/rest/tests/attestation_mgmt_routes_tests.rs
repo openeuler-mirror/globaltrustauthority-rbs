@@ -76,7 +76,7 @@ struct StubAuth {
 
 #[async_trait]
 impl Auth for StubAuth {
-    async fn authenticate(&self, _token: &str, token_type: TokenType) -> Result<AuthContext, AuthError> {
+    async fn authenticate(&self, _token: &str, token_type: TokenType, _client_ip: Option<&str>) -> Result<AuthContext, AuthError> {
         match token_type {
             TokenType::Bearer => Ok(AuthContext::Bearer(BearerContext {
                 iss: "test-issuer".to_string(),

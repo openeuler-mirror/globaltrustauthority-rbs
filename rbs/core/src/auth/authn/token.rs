@@ -133,7 +133,8 @@ impl AttestTokenVerifier {
 impl TokenVerifier for AttestTokenVerifier {
     type Context = AttestContext;
 
-    async fn verify(&self, token: &str) -> Result<AttestContext, AuthError> {
+    /// Attest failures are not lockout-counted, so `client_ip` is ignored.
+    async fn verify(&self, token: &str, _client_ip: Option<&str>) -> Result<AttestContext, AuthError> {
         let header = decode_token_header(token)?;
         validate_algorithm(&header.alg)?;
 
@@ -857,7 +858,7 @@ mod tests {
     #[tokio::test]
     async fn test_attest_token_malformed_format() {
         let verifier = create_verifier();
-        let result = verifier.verify(MALFORMED_TOKEN).await;
+        let result = verifier.verify(MALFORMED_TOKEN, None).await;
         assert!(result.is_err());
     }
 
@@ -890,7 +891,7 @@ mod tests {
             .expect("create RSA-PSS signer");
         let token = jwt::encode_with_signer(&payload, &header, &signer).expect("sign RSA-PSS JWT");
 
-        verifier.verify(&token).await.expect("RBS should verify a josekit RSA-PSS AttestToken");
+        verifier.verify(&token, None).await.expect("RBS should verify a josekit RSA-PSS AttestToken");
     }
 
     #[tokio::test]
@@ -1206,7 +1207,7 @@ mod tests {
         let token =
             sign_sm2_attest_token(&priv_pem, "Global Trust Authority", Some("rbs"), exp);
 
-        let result = verifier.verify(&token).await;
+        let result = verifier.verify(&token, None).await;
         assert!(result.is_ok(), "valid SM2 AttestToken should verify: {:?}", result.err());
         assert_eq!(result.unwrap().token_type, TokenType::Attest);
     }
@@ -1227,7 +1228,7 @@ mod tests {
         let token =
             sign_sm2_attest_token(&priv_pem, "Global Trust Authority", Some("rbs"), exp);
 
-        let result = verifier.verify(&token).await;
+        let result = verifier.verify(&token, None).await;
         assert!(result.is_err(), "expired SM2 AttestToken must be rejected");
         match result.unwrap_err() {
             AuthError::TokenExpired => {}
@@ -1257,7 +1258,7 @@ mod tests {
             b"",
         );
 
-        let result = verifier.verify(&token).await;
+        let result = verifier.verify(&token, None).await;
         assert!(result.is_err(), "SM2 AttestToken with empty user ID must be rejected");
         match result.unwrap_err() {
             AuthError::TokenInvalid { .. } => {}
@@ -1322,7 +1323,7 @@ mod tests {
         let sig_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&sig);
         let token = format!("{}.{}", signing_input, sig_b64);
 
-        let result = verifier.verify(&token).await;
+        let result = verifier.verify(&token, None).await;
         assert!(result.is_ok(), "SM2 AttestToken via JWKS should verify: {:?}", result.err());
         assert_eq!(result.unwrap().token_type, TokenType::Attest);
     }
@@ -1464,7 +1465,7 @@ mod tests {
             Some("es512-kid-1"),
         );
         let context = verifier
-            .verify(&token)
+            .verify(&token, None)
             .await
             .expect("ES512 AttestToken should verify via JWKS");
         assert_eq!(context.token_type, TokenType::Attest);
@@ -1485,7 +1486,7 @@ mod tests {
 
         let token = sign_es512_jwt(&key_pair.to_pem_private_key(), attest_claims(3600), None);
         let context = verifier
-            .verify(&token)
+            .verify(&token, None)
             .await
             .expect("ES512 AttestToken without kid should verify via JWKS");
         assert_eq!(context.token_type, TokenType::Attest);
@@ -1507,7 +1508,7 @@ mod tests {
             attest_claims(3600),
             Some("unknown-kid"),
         );
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert!(
                 reason.contains("not found in JWKS"),
                 "unexpected reason: {reason}"
@@ -1535,7 +1536,7 @@ mod tests {
             attest_claims(3600),
             Some("p256-kid"),
         );
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert!(
                 reason.contains("not found in JWKS"),
                 "unexpected reason: {reason}"
@@ -1556,7 +1557,7 @@ mod tests {
 
         let key_pair = generate_p521_key_pair();
         let token = sign_es512_jwt(&key_pair.to_pem_private_key(), attest_claims(3600), None);
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert!(
                 reason.contains("no ES512 key in JWKS"),
                 "unexpected reason: {reason}"
@@ -1582,7 +1583,7 @@ mod tests {
             attest_claims(3600),
             Some("broken-kid"),
         );
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert!(
                 reason.contains("failed to create ES512 verifier from JWK"),
                 "unexpected reason: {reason}"
@@ -1601,7 +1602,7 @@ mod tests {
             attest_claims(3600),
             Some("es512-kid-1"),
         );
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert!(
                 reason.contains("no key configured for ES512 verification"),
                 "unexpected reason: {reason}"
@@ -1618,7 +1619,7 @@ mod tests {
         let verifier = pem_verifier(&trusted.to_pem_public_key(), Some("rbs"));
         let token = sign_es512_jwt(&attacker.to_pem_private_key(), attest_claims(3600), None);
 
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => {
                 assert_eq!(reason, "invalid signature");
             }
@@ -1639,7 +1640,7 @@ mod tests {
         });
         let token = sign_es512_jwt(&key_pair.to_pem_private_key(), claims, None);
 
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert_eq!(reason, "missing iss claim"),
             other => panic!("expected TokenInvalid, got: {:?}", other.map(|_| ())),
         }
@@ -1655,7 +1656,7 @@ mod tests {
         claims["iss"] = serde_json::Value::String("another issuer".to_string());
         let token = sign_es512_jwt(&key_pair.to_pem_private_key(), claims, None);
 
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert!(
                 reason.contains("issuer"),
                 "unexpected reason: {reason}"
@@ -1683,7 +1684,7 @@ mod tests {
     async fn test_sm2_rejects_undecodable_signature() {
         let verifier = create_verifier();
         let token = sm2_jws_with_signature(attest_claims(3600), "!!not-base64!!");
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert_eq!(reason, "invalid token"),
             other => panic!("expected TokenInvalid, got: {:?}", other.map(|_| ())),
         }
@@ -1698,7 +1699,7 @@ mod tests {
         let signature = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([0u8; 100]);
         let token = sm2_jws_with_signature(attest_claims(3600), &signature);
 
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert_eq!(reason, "invalid token"),
             other => panic!("expected TokenInvalid, got: {:?}", other.map(|_| ())),
         }
@@ -1711,7 +1712,7 @@ mod tests {
         let (_, priv_pem) = sm2_jwk_with_private_pem(None);
         let token = sign_sm2_jws(&priv_pem, None, attest_claims(3600));
 
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert!(
                 reason.contains("no key configured for SM2 verification"),
                 "unexpected reason: {reason}"
@@ -1736,7 +1737,7 @@ mod tests {
 
         let token = sign_sm2_jws(&priv_pem, None, attest_claims(3600));
         let context = verifier
-            .verify(&token)
+            .verify(&token, None)
             .await
             .expect("SM2 AttestToken should verify via JWKS");
         assert_eq!(context.token_type, TokenType::Attest);
@@ -1755,7 +1756,7 @@ mod tests {
 
         for kid in [Some("sm2-kid-1"), None] {
             let token = sign_sm2_jws(&priv_pem, kid, attest_claims(3600));
-            match verifier.verify(&token).await {
+            match verifier.verify(&token, None).await {
                 Err(AuthError::TokenInvalid { reason }) => assert!(
                     reason.contains("no SM2 key found in JWKS"),
                     "unexpected reason: {reason}"
@@ -1776,7 +1777,7 @@ mod tests {
         let (private_pem, _) = generate_rsa_key_pair();
         let token = sign_ps256_jwt(&private_pem, attest_claims(3600), None);
 
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert_eq!(reason, "no JWKS loaded"),
             other => panic!("expected TokenInvalid, got: {:?}", other.map(|_| ())),
         }
@@ -1791,7 +1792,7 @@ mod tests {
 
         let token = sign_ps256_jwt(&private_pem, attest_claims(3600), Some("rsa-kid-1"));
         let context = verifier
-            .verify(&token)
+            .verify(&token, None)
             .await
             .expect("RSA-PSS AttestToken should verify via JWKS");
         assert_eq!(context.token_type, TokenType::Attest);
@@ -1805,7 +1806,7 @@ mod tests {
         let verifier = jwks_verifier(vec![jwk], Some("rbs"));
 
         let token = sign_ps256_jwt(&private_pem, attest_claims(3600), Some("unknown-kid"));
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert!(
                 reason.contains("not found in JWKS"),
                 "unexpected reason: {reason}"
@@ -1822,7 +1823,7 @@ mod tests {
 
         let token = sign_ps256_jwt(&private_pem, attest_claims(3600), None);
         let context = verifier
-            .verify(&token)
+            .verify(&token, None)
             .await
             .expect("RSA-PSS AttestToken without kid should verify via JWKS");
         assert_eq!(context.token_type, TokenType::Attest);
@@ -1835,7 +1836,7 @@ mod tests {
         let (private_pem, _) = generate_rsa_key_pair();
         let token = sign_ps256_jwt(&private_pem, attest_claims(3600), None);
 
-        match verifier.verify(&token).await {
+        match verifier.verify(&token, None).await {
             Err(AuthError::TokenInvalid { reason }) => assert_eq!(reason, "no keys in JWKS"),
             other => panic!("expected TokenInvalid, got: {:?}", other.map(|_| ())),
         }

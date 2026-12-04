@@ -26,6 +26,7 @@ use socket2::{Domain, Socket, Type};
 
 #[cfg(feature = "per-ip-rate-limit")]
 use super::rate_limit;
+use super::client_ip;
 use super::health;
 use crate::routes::error::{json_error_handler, query_error_handler};
 use crate::routes::{config as routes_config, not_found, version};
@@ -186,8 +187,9 @@ impl BoundServer {
         } else {
             None
         };
-        #[cfg(feature = "per-ip-rate-limit")]
-        let trusted_proxy_set = rate_limit::TrustedProxySet::from_addrs(&rest.trusted_proxy.addrs);
+        // Registered unconditionally: the auth middleware resolves the client IP
+        // for Bearer failure-lockout keying from the trusted-proxy set.
+        let trusted_proxy_set = client_ip::TrustedProxySet::from_addrs(&rest.trusted_proxy.addrs);
 
         #[cfg(feature = "per-ip-rate-limit")]
         if let Some(ref lim) = limiter_opt {
@@ -227,6 +229,7 @@ impl BoundServer {
             let app = App::new()
                 .app_data(web::Data::new(core.clone()))
                 .app_data(web::Data::new(auth))
+                .app_data(web::Data::new(trusted_proxy_set.clone()))
                 .app_data(web::PayloadConfig::new(body_limit))
                 .app_data(web::Data::new(max_uri_len as usize))
                 .app_data(web::JsonConfig::default().limit(body_limit).error_handler(json_error_handler))
@@ -236,7 +239,6 @@ impl BoundServer {
                 .wrap(from_fn(crate::middleware::auth_middleware));
             #[cfg(feature = "per-ip-rate-limit")]
             let app = {
-                let app = app.app_data(web::Data::new(trusted_proxy_set.clone()));
                 let app =
                     if let Some(ref lim) = limiter_opt { app.app_data(web::Data::new(Arc::clone(lim))) } else { app };
                 app.wrap(from_fn(rate_limit::per_ip_rate_limit_middleware))

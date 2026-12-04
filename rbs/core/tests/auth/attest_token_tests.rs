@@ -38,7 +38,7 @@ async fn test_attest_fail_017_expired_token_rejected() {
         "exp": now - 3600,
     });
     let token = sign_ps256_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(result.is_err());
     assert!(matches!(result, Err(AuthError::TokenExpired)));
 }
@@ -56,7 +56,7 @@ async fn test_attest_fail_017_iss_mismatch_rejected() {
         "exp": now + 3600,
     });
     let token = sign_ps256_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(result.is_err());
     assert!(matches!(result, Err(AuthError::TokenInvalid { .. })));
 }
@@ -67,7 +67,7 @@ async fn test_attest_fail_017_iss_mismatch_rejected() {
 async fn test_attest_fail_017_malformed_format_rejected() {
     let (pub_pem, _) = generate_rsa_keypair();
     let verifier = make_attest_verifier(&pub_pem, "Global Trust Authority", Some("rbs"));
-    let result = verifier.verify(MALFORMED_TOKEN).await;
+    let result = verifier.verify(MALFORMED_TOKEN, None).await;
     assert!(result.is_err());
     assert!(matches!(result, Err(AuthError::TokenInvalid { .. })));
 }
@@ -90,7 +90,7 @@ async fn test_attest_es512_valid_token_accepted() {
         "exp": now_secs() + 3600,
     });
     let token = sign_es512_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(result.is_ok(), "valid ES512 attest token must verify: {:?}", result.err());
 }
 
@@ -106,7 +106,7 @@ async fn test_attest_es512_expired_token_rejected() {
         "exp": now_secs() - 3600,
     });
     let token = sign_es512_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(matches!(result, Err(AuthError::TokenExpired)), "got {:?}", result.err());
 }
 
@@ -121,7 +121,7 @@ async fn test_attest_es512_missing_exp_rejected() {
         "aud": "rbs",
     });
     let token = sign_es512_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(
         matches!(&result, Err(AuthError::TokenInvalid { reason }) if reason.contains("missing exp")),
         "got {:?}",

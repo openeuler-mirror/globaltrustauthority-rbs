@@ -14,8 +14,7 @@
 //! Client IP for the limiter is taken from the direct peer, or from Forwarded/X-Forwarded-For
 //! when the peer is in the trusted-proxy set (to avoid spoofing by untrusted clients).
 
-use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
@@ -26,65 +25,12 @@ use actix_web::{web, Error, HttpResponse};
 use governor::{Quota, RateLimiter};
 use rbs_api_types::ErrorBody;
 
+use super::client_ip::client_ip_for_request;
+// Public re-export: `rate_limit::TrustedProxySet` stays the stable external path.
+pub use super::client_ip::TrustedProxySet;
+
 /// Keyed rate limiter type: one token bucket per client IP.
-pub type KeyedLimiter = governor::DefaultKeyedRateLimiter<std::net::IpAddr>;
-
-/// Set of peer IPs that are trusted proxies. When the request's peer is in this set,
-/// client IP is taken from Forwarded / X-Forwarded-For (realip); otherwise the peer is used.
-#[derive(Clone, Default)]
-pub struct TrustedProxySet(HashSet<IpAddr>);
-
-impl TrustedProxySet {
-    /// Builds from config strings (e.g. "127.0.0.1", "::1"). Invalid entries are skipped.
-    #[must_use]
-    pub fn from_addrs(addrs: &[String]) -> Self {
-        let set: HashSet<IpAddr> = addrs
-            .iter()
-            .filter_map(|s| {
-                let s = s.trim();
-                if s.is_empty() {
-                    return None;
-                }
-                // Allow "ip" or "ip:port".
-                if let Ok(ip) = s.parse::<IpAddr>() {
-                    return Some(ip);
-                }
-                if let Ok(sa) = s.parse::<SocketAddr>() {
-                    return Some(sa.ip());
-                }
-                None
-            })
-            .collect();
-        Self(set)
-    }
-
-    #[must_use]
-    pub fn is_trusted(&self, peer_ip: IpAddr) -> bool {
-        self.0.contains(&peer_ip)
-    }
-}
-
-/// Resolves the client IP for rate limiting and audit: when the direct peer is a trusted proxy,
-/// uses Forwarded/X-Forwarded-For (realip); otherwise uses the peer address.
-fn client_ip_for_request(
-    peer_addr: Option<SocketAddr>,
-    realip_str: Option<&str>,
-    trusted: &TrustedProxySet,
-) -> Option<IpAddr> {
-    let peer_ip = peer_addr?.ip();
-    if trusted.is_trusted(peer_ip) {
-        // Use forwarded client IP only when peer is trusted (prevents spoofing).
-        if let Some(rip) = realip_str {
-            if let Ok(sa) = rip.trim().parse::<SocketAddr>() {
-                return Some(sa.ip());
-            }
-            if let Ok(ip) = rip.trim().parse::<IpAddr>() {
-                return Some(ip);
-            }
-        }
-    }
-    Some(peer_ip)
-}
+pub type KeyedLimiter = governor::DefaultKeyedRateLimiter<IpAddr>;
 
 /// Builds a keyed rate limiter from REST rate_limit config.
 /// `requests_per_sec` is clamped to at least 1; invalid or zero `burst` falls back to `requests_per_sec`.
@@ -140,102 +86,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-
-    #[test]
-    fn trusted_proxy_from_addrs_skips_empty_and_invalid() {
-        let t = TrustedProxySet::from_addrs(&[
-            "".to_string(),
-            "  ".to_string(),
-            "not-an-ip".to_string(),
-        ]);
-        assert!(!t.is_trusted(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
-    }
-
-    #[test]
-    fn trusted_proxy_from_addrs_trims_whitespace() {
-        let t = TrustedProxySet::from_addrs(&["  127.0.0.1  ".to_string()]);
-        assert!(t.is_trusted(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
-    }
-
-    #[test]
-    fn trusted_proxy_empty_set_is_not_trusted() {
-        let t = TrustedProxySet::from_addrs(&[]);
-        assert!(!t.is_trusted(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
-        assert!(!t.is_trusted(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-    }
-
-    #[test]
-    fn trusted_proxy_ipv6_addr() {
-        let t = TrustedProxySet::from_addrs(&["::1".to_string()]);
-        assert!(t.is_trusted(IpAddr::V6(Ipv6Addr::LOCALHOST)));
-        assert!(!t.is_trusted(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
-    }
-
-    #[test]
-    fn client_ip_trusted_peer_uses_realip_socket_addr() {
-        let trusted = TrustedProxySet::from_addrs(&["127.0.0.1".to_string()]);
-        let ip = client_ip_for_request(
-            Some("127.0.0.1:8080".parse().unwrap()),
-            Some("192.0.2.1:12345"),
-            &trusted,
-        );
-        assert_eq!(ip, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
-    }
-
-    #[test]
-    fn client_ip_trusted_peer_uses_realip_bare_ip() {
-        let trusted = TrustedProxySet::from_addrs(&["127.0.0.1".to_string()]);
-        let ip = client_ip_for_request(
-            Some("127.0.0.1:8080".parse().unwrap()),
-            Some("192.0.2.50"),
-            &trusted,
-        );
-        assert_eq!(ip, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 50))));
-    }
-
-    /// A trusted peer whose forwarded value is not a socket address or IP (e.g.
-    /// a malformed header) falls back to the peer address instead of dropping
-    /// the key or trusting garbage.
-    #[test]
-    fn client_ip_trusted_peer_unparsable_realip_falls_back_to_peer() {
-        let trusted = TrustedProxySet::from_addrs(&["127.0.0.1".to_string()]);
-        let ip = client_ip_for_request(
-            Some("127.0.0.1:8080".parse().unwrap()),
-            Some("not-an-ip"),
-            &trusted,
-        );
-        assert_eq!(ip, Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
-    }
-
-    #[test]
-    fn client_ip_untrusted_peer_ignores_realip() {
-        let trusted = TrustedProxySet::from_addrs(&["10.0.0.1".to_string()]);
-        let ip = client_ip_for_request(
-            Some("192.0.2.1:4321".parse().unwrap()),
-            Some("10.0.0.1:80"),
-            &trusted,
-        );
-        assert_eq!(ip, Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))));
-    }
-
-    #[test]
-    fn client_ip_trusted_peer_no_realip_falls_back_to_peer() {
-        let trusted = TrustedProxySet::from_addrs(&["127.0.0.1".to_string()]);
-        let ip = client_ip_for_request(
-            Some("127.0.0.1:8080".parse().unwrap()),
-            None,
-            &trusted,
-        );
-        assert_eq!(ip, Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))));
-    }
-
-    #[test]
-    fn client_ip_no_peer_returns_none() {
-        let trusted = TrustedProxySet::from_addrs(&[]);
-        let ip = client_ip_for_request(None, None, &trusted);
-        assert_eq!(ip, None);
-    }
 
     #[test]
     fn build_limiter_zero_rps_clamped_to_one() {

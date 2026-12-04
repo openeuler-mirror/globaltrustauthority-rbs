@@ -95,7 +95,7 @@ async fn test_token_verify_048_invalid_signature_returns_token_invalid() {
     let verifier = make_verifier(key_file.path().to_str().unwrap());
 
     let token = sign_jwt(&priv_b, &valid_claims());
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
 
     assert!(result.is_err());
     assert!(matches!(
@@ -113,7 +113,7 @@ async fn test_token_verify_048_valid_signature_succeeds() {
     let verifier = make_verifier(key_file.path().to_str().unwrap());
 
     let token = sign_jwt(&priv_a, &valid_claims());
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
 
     assert!(result.is_ok(), "valid token should verify: {:?}", result.err());
 }
@@ -126,7 +126,7 @@ async fn test_token_verify_048_malformed_token_returns_token_invalid() {
     let key_file = write_key_file(&pub_a);
     let verifier = make_verifier(key_file.path().to_str().unwrap());
 
-    let result = verifier.verify("not.a.valid.token").await;
+    let result = verifier.verify("not.a.valid.token", None).await;
     assert!(result.is_err());
     assert!(matches!(
         result.unwrap_err(),
@@ -155,7 +155,7 @@ async fn test_token_verify_051_missing_exp_returns_token_invalid() {
     });
 
     let token = sign_jwt(&priv_a, &claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
 
     assert!(result.is_err());
     assert!(matches!(
@@ -180,7 +180,7 @@ async fn test_token_verify_051_missing_iss_returns_token_invalid() {
     });
 
     let token = sign_jwt(&priv_a, &claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
 
     assert!(result.is_err());
     assert!(matches!(
@@ -203,7 +203,7 @@ async fn test_token_verify_051_missing_both_claims_returns_token_invalid() {
     });
 
     let token = sign_jwt(&priv_a, &claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
 
     assert!(result.is_err());
     assert!(matches!(
@@ -219,5 +219,5 @@ async fn configured_audience_requires_an_aud_claim() {
     let verifier = make_verifier(key_file.path().to_str().unwrap());
     let mut claims = valid_claims();
     claims.as_object_mut().unwrap().remove("aud");
-    assert!(verifier.verify(&sign_jwt(&private, &claims)).await.is_err());
+    assert!(verifier.verify(&sign_jwt(&private, &claims), None).await.is_err());
 }

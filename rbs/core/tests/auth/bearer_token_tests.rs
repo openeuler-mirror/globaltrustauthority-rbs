@@ -39,7 +39,7 @@ const MALFORMED_TOKEN: &str = "not.a.valid.jwt.token";
 async fn test_bearer_fail_010_malformed_token() {
     let (pub_pem, _) = generate_rsa_keypair();
     let verifier = make_bearer_verifier(&pub_pem, ISSUER, AUDIENCE, Arc::new(LockoutTracker::new()));
-    let result = verifier.verify(MALFORMED_TOKEN).await;
+    let result = verifier.verify(MALFORMED_TOKEN, None).await;
     assert!(matches!(result, Err(AuthError::TokenInvalid { .. })));
 }
 
@@ -58,7 +58,7 @@ async fn test_bearer_fail_010_expired_token() {
         "role": "admin",
     });
     let token = sign_ps256_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(matches!(result, Err(AuthError::TokenExpired)));
 }
 
@@ -71,7 +71,7 @@ async fn test_bearer_fail_010_locked_account() {
     let verifier = make_bearer_verifier(&pub_pem, ISSUER, AUDIENCE, Arc::clone(&tracker));
 
     for _ in 0..5 {
-        tracker.record_failure("testuser");
+        tracker.record_failure("testuser", "");
     }
 
     let now = now_secs();
@@ -83,7 +83,7 @@ async fn test_bearer_fail_010_locked_account() {
         "role": "admin",
     });
     let token = sign_ps256_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(matches!(result, Err(AuthError::AccountLocked)));
 }
 
@@ -96,16 +96,16 @@ async fn test_bearer_fail_010_all_errors_are_auth_errors() {
     let tracker = Arc::new(LockoutTracker::new());
     let verifier = make_bearer_verifier(&pub_pem, ISSUER, AUDIENCE, Arc::clone(&tracker));
 
-    let err1 = verifier.verify(MALFORMED_TOKEN).await.unwrap_err();
+    let err1 = verifier.verify(MALFORMED_TOKEN, None).await.unwrap_err();
     let now = now_secs();
     let expired_claims = json!({"sub":"u","iss":ISSUER,"aud":AUDIENCE,"exp":now-3600});
-    let err2 = verifier.verify(&sign_ps256_jwt(&priv_pem, expired_claims)).await.unwrap_err();
+    let err2 = verifier.verify(&sign_ps256_jwt(&priv_pem, expired_claims), None).await.unwrap_err();
 
     for _ in 0..5 {
-        tracker.record_failure("u");
+        tracker.record_failure("u", "");
     }
     let locked_claims = json!({"sub":"u","iss":ISSUER,"aud":AUDIENCE,"exp":now+3600});
-    let err3 = verifier.verify(&sign_ps256_jwt(&priv_pem, locked_claims)).await.unwrap_err();
+    let err3 = verifier.verify(&sign_ps256_jwt(&priv_pem, locked_claims), None).await.unwrap_err();
 
     assert!(matches!(err1, AuthError::TokenInvalid { .. }));
     assert!(matches!(err2, AuthError::TokenExpired));
@@ -132,7 +132,7 @@ async fn test_bearer_boundary_011_exp_at_current_timestamp() {
         "role": "admin",
     });
     let token = sign_ps256_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(matches!(result, Err(AuthError::TokenExpired)));
 }
 
@@ -154,7 +154,7 @@ async fn test_bearer_boundary_011_empty_sub_rejected() {
         "exp": now + 3600,
     });
     let token = sign_ps256_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(matches!(result, Err(AuthError::TokenInvalid { .. })));
 }
 
@@ -172,7 +172,7 @@ async fn test_bearer_boundary_011_no_role_uses_stored_role() {
         "exp": now + 3600,
     });
     let token = sign_ps256_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap().role, "user");
 }
@@ -191,7 +191,7 @@ async fn test_bearer_boundary_011_minimal_claims_succeeds() {
         "exp": now + 3600,
     });
     let token = sign_ps256_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(result.is_ok());
     let ctx = result.unwrap();
     assert_eq!(ctx.sub, "testuser");
@@ -216,7 +216,7 @@ async fn test_claims_required_029_missing_sub_rejected() {
         "role": "admin",
     });
     let token = sign_ps256_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(matches!(result, Err(AuthError::TokenInvalid { .. })));
 }
 
@@ -233,7 +233,7 @@ async fn test_claims_required_029_missing_exp_rejected() {
         "role": "admin",
     });
     let token = sign_ps256_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(matches!(result, Err(AuthError::TokenInvalid { .. })));
 }
 
@@ -252,7 +252,7 @@ async fn test_claims_required_029_iss_mismatch_rejected() {
         "role": "admin",
     });
     let token = sign_ps256_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(matches!(result, Err(AuthError::TokenInvalid { .. })));
 }
 
@@ -270,7 +270,7 @@ async fn test_claims_required_029_no_role_uses_stored_role() {
         "exp": now + 3600,
     });
     let token = sign_ps256_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap().role, "user");
 }
@@ -288,7 +288,7 @@ async fn bearer_role_claim_does_not_override_stored_role() {
         "role": "admin",
     });
 
-    let ctx = verifier.verify(&sign_ps256_jwt(&priv_pem, claims)).await.unwrap();
+    let ctx = verifier.verify(&sign_ps256_jwt(&priv_pem, claims), None).await.unwrap();
     assert_eq!(ctx.role, "user");
     assert_eq!(ctx.claims["role"], "admin");
 }
@@ -305,7 +305,7 @@ async fn bearer_without_role_claim_uses_stored_admin_role() {
         "exp": now_secs() + 3600,
     });
 
-    let ctx = verifier.verify(&sign_ps256_jwt(&priv_pem, claims)).await.unwrap();
+    let ctx = verifier.verify(&sign_ps256_jwt(&priv_pem, claims), None).await.unwrap();
     assert_eq!(ctx.role, "admin");
     assert!(ctx.claims.get("role").is_none());
 }
@@ -328,7 +328,7 @@ async fn test_bearer_es512_valid_token_accepted() {
         "exp": now_secs() + 3600,
     });
     let token = sign_es512_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(result.is_ok(), "valid ES512 bearer token must verify: {:?}", result.err());
 }
 
@@ -345,7 +345,7 @@ async fn test_bearer_es512_expired_token_rejected() {
         "exp": now_secs() - 3600,
     });
     let token = sign_es512_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(matches!(result, Err(AuthError::TokenExpired)), "got {:?}", result.err());
 }
 
@@ -361,7 +361,7 @@ async fn test_bearer_es512_missing_exp_rejected() {
         "aud": AUDIENCE,
     });
     let token = sign_es512_jwt(&priv_pem, claims);
-    let result = verifier.verify(&token).await;
+    let result = verifier.verify(&token, None).await;
     assert!(
         matches!(&result, Err(AuthError::TokenInvalid { reason }) if reason.contains("missing exp")),
         "got {:?}",
